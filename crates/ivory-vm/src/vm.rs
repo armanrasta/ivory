@@ -1,9 +1,13 @@
 //! wasmi interpreter and `env` host functions.
 
 use ivory_core::Log;
+use ivory_ledger::{self, LedgerError};
 use ivory_primitives::{Address, Bytes, H256, U256};
 use ivory_state::StateDB;
-use wasmi::{Caller, Config, Engine, Linker, Module, Store};
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use wasmi::{Caller, Config, Engine, Extern, Linker, Module, Store};
 
 use crate::error::VmError;
 
@@ -23,8 +27,55 @@ pub struct VmOutput {
 struct Host {
     state: StateDB,
     address: Address,
+    caller: Address,
     logs: Vec<Log>,
     calldata: Vec<u8>,
+}
+
+fn read_word(caller: &Caller<'_, Host>, ptr: i32) -> Option<[u8; 32]> {
+    let offset = usize::try_from(ptr).ok()?;
+    let Some(Extern::Memory(memory)) = caller.get_export("memory") else {
+        return None;
+    };
+    let end = offset.checked_add(32)?;
+    let slice = memory.data(caller).get(offset..end)?;
+    let mut word = [0u8; 32];
+    word.copy_from_slice(slice);
+    Some(word)
+}
+
+fn write_word(caller: &mut Caller<'_, Host>, ptr: i32, word: &[u8; 32]) -> bool {
+    let Ok(offset) = usize::try_from(ptr) else {
+        return false;
+    };
+    let Some(Extern::Memory(memory)) = caller.get_export("memory") else {
+        return false;
+    };
+    let Some(end) = offset.checked_add(32) else {
+        return false;
+    };
+    let Some(dst) = memory.data_mut(caller).get_mut(offset..end) else {
+        return false;
+    };
+    dst.copy_from_slice(word);
+    true
+}
+
+fn decode_address(word: &[u8; 32]) -> Option<Address> {
+    if word[..12].iter().any(|b| *b != 0) {
+        return None;
+    }
+    let mut bytes = [0u8; 20];
+    bytes.copy_from_slice(&word[12..]);
+    Some(Address::from_bytes(bytes))
+}
+
+fn ledger_code(err: LedgerError) -> i32 {
+    match err {
+        LedgerError::InsufficientBalance | LedgerError::InsufficientSupply => 1,
+        LedgerError::Overflow => 3,
+        LedgerError::InvalidArgument | LedgerError::LimitReached => 2,
+    }
 }
 
 fn slot_key(slot: i32) -> H256 {
@@ -42,6 +93,7 @@ fn topic_from_i32(topic: i32) -> H256 {
 /// wasmi engine wrapper.
 pub struct WasmVm {
     engine: Engine,
+    modules: Mutex<HashMap<Vec<u8>, Module>>,
 }
 
 impl Default for WasmVm {
@@ -58,13 +110,14 @@ impl WasmVm {
         config.consume_fuel(true);
         Self {
             engine: Engine::new(&config),
+            modules: Mutex::new(HashMap::new()),
         }
     }
 
     /// Load `code`, instantiate with host imports, call `call`.
     ///
-    /// `gas_limit` is remaining gas after intrinsic. `0` is treated as a large
-    /// default so unit tests that omit metering still run.
+    /// `gas_limit` is remaining gas after intrinsic. Zero fuel cannot execute
+    /// instructions (fuel metering is always on).
     ///
     /// # Errors
     ///
@@ -77,24 +130,59 @@ impl WasmVm {
         gas_limit: u64,
         input: &[u8],
     ) -> Result<VmOutput, VmError> {
-        let fuel = if gas_limit == 0 {
-            10_000_000
-        } else {
-            gas_limit
+        self.execute_with_caller(code, state, address, address, gas_limit, input)
+    }
+
+    /// Load `code`, instantiate with host imports, call `call`, exposing the
+    /// transaction sender as `caller`.
+    ///
+    /// `gas_limit` is remaining gas after intrinsic. Zero fuel cannot execute
+    /// instructions (fuel metering is always on).
+    ///
+    /// # Errors
+    ///
+    /// [`VmError`] on invalid modules, missing exports, traps, or out-of-fuel.
+    pub fn execute_with_caller(
+        &self,
+        code: &[u8],
+        state: &StateDB,
+        address: Address,
+        caller: Address,
+        gas_limit: u64,
+        input: &[u8],
+    ) -> Result<VmOutput, VmError> {
+        let module = {
+            let cached = self
+                .modules
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(code)
+                .cloned();
+            if let Some(module) = cached {
+                module
+            } else {
+                let module = Module::new(&self.engine, code)
+                    .map_err(|e| VmError::InvalidModule(e.to_string()))?;
+                let mut cache = self.modules.lock().unwrap_or_else(|e| e.into_inner());
+                if cache.len() >= 64 {
+                    cache.clear();
+                }
+                cache.insert(code.to_vec(), module.clone());
+                module
+            }
         };
-        let module =
-            Module::new(&self.engine, code).map_err(|e| VmError::InvalidModule(e.to_string()))?;
         let mut store = Store::new(
             &self.engine,
             Host {
                 state: state.clone(),
                 address,
+                caller,
                 logs: Vec::new(),
                 calldata: input.to_vec(),
             },
         );
         store
-            .set_fuel(fuel)
+            .set_fuel(gas_limit)
             .map_err(|e| VmError::Instantiate(e.to_string()))?;
         let mut linker = Linker::new(&self.engine);
 
@@ -160,6 +248,237 @@ impl WasmVm {
             )
             .map_err(|e| VmError::Instantiate(e.to_string()))?;
 
+        linker
+            .func_wrap(
+                "env",
+                "caller",
+                |mut caller: Caller<'_, Host>, out_ptr: i32| -> i32 {
+                    let word = caller.data().caller.to_h256().to_bytes();
+                    if write_word(&mut caller, out_ptr, &word) {
+                        0
+                    } else {
+                        2
+                    }
+                },
+            )
+            .map_err(|e| VmError::Instantiate(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "ledger_get",
+                |mut caller: Caller<'_, Host>, key_ptr: i32, out_ptr: i32| -> i32 {
+                    let Some(key) = read_word(&caller, key_ptr) else {
+                        return 2;
+                    };
+                    let value = {
+                        let host = caller.data();
+                        ivory_ledger::entry_get(&host.state, host.address, H256::from_bytes(key))
+                    };
+                    match value {
+                        Some(value) => {
+                            if write_word(&mut caller, out_ptr, &value.to_be_bytes()) {
+                                1
+                            } else {
+                                2
+                            }
+                        }
+                        None => 0,
+                    }
+                },
+            )
+            .map_err(|e| VmError::Instantiate(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "ledger_set",
+                |caller: Caller<'_, Host>, key_ptr: i32, value_ptr: i32| -> i32 {
+                    let Some(key) = read_word(&caller, key_ptr) else {
+                        return 2;
+                    };
+                    let Some(value) = read_word(&caller, value_ptr) else {
+                        return 2;
+                    };
+                    let host = caller.data();
+                    match ivory_ledger::entry_set(
+                        &host.state,
+                        host.address,
+                        H256::from_bytes(key),
+                        U256::from_be_bytes(value),
+                    ) {
+                        Ok(()) => 0,
+                        Err(err) => ledger_code(err),
+                    }
+                },
+            )
+            .map_err(|e| VmError::Instantiate(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "ledger_balance",
+                |mut caller: Caller<'_, Host>,
+                 asset_ptr: i32,
+                 holder_ptr: i32,
+                 out_ptr: i32|
+                 -> i32 {
+                    let Some(asset) = read_word(&caller, asset_ptr) else {
+                        return 2;
+                    };
+                    let Some(holder_word) = read_word(&caller, holder_ptr) else {
+                        return 2;
+                    };
+                    let Some(holder) = decode_address(&holder_word) else {
+                        return 2;
+                    };
+                    let value = {
+                        let host = caller.data();
+                        ivory_ledger::balance(
+                            &host.state,
+                            host.address,
+                            H256::from_bytes(asset),
+                            holder,
+                        )
+                    };
+                    if write_word(&mut caller, out_ptr, &value.to_be_bytes()) {
+                        0
+                    } else {
+                        2
+                    }
+                },
+            )
+            .map_err(|e| VmError::Instantiate(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "ledger_supply",
+                |mut caller: Caller<'_, Host>, asset_ptr: i32, out_ptr: i32| -> i32 {
+                    let Some(asset) = read_word(&caller, asset_ptr) else {
+                        return 2;
+                    };
+                    let value = {
+                        let host = caller.data();
+                        ivory_ledger::supply(&host.state, host.address, H256::from_bytes(asset))
+                    };
+                    if write_word(&mut caller, out_ptr, &value.to_be_bytes()) {
+                        0
+                    } else {
+                        2
+                    }
+                },
+            )
+            .map_err(|e| VmError::Instantiate(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "ledger_transfer",
+                |caller: Caller<'_, Host>,
+                 asset_ptr: i32,
+                 from_ptr: i32,
+                 to_ptr: i32,
+                 amount_ptr: i32|
+                 -> i32 {
+                    let Some(asset) = read_word(&caller, asset_ptr) else {
+                        return 2;
+                    };
+                    let Some(from_word) = read_word(&caller, from_ptr) else {
+                        return 2;
+                    };
+                    let Some(from) = decode_address(&from_word) else {
+                        return 2;
+                    };
+                    let Some(to_word) = read_word(&caller, to_ptr) else {
+                        return 2;
+                    };
+                    let Some(to) = decode_address(&to_word) else {
+                        return 2;
+                    };
+                    let Some(amount) = read_word(&caller, amount_ptr) else {
+                        return 2;
+                    };
+                    let host = caller.data();
+                    match ivory_ledger::transfer(
+                        &host.state,
+                        host.address,
+                        H256::from_bytes(asset),
+                        from,
+                        to,
+                        U256::from_be_bytes(amount),
+                    ) {
+                        Ok(()) => 0,
+                        Err(err) => ledger_code(err),
+                    }
+                },
+            )
+            .map_err(|e| VmError::Instantiate(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "ledger_mint",
+                |caller: Caller<'_, Host>, asset_ptr: i32, to_ptr: i32, amount_ptr: i32| -> i32 {
+                    let Some(asset) = read_word(&caller, asset_ptr) else {
+                        return 2;
+                    };
+                    let Some(to_word) = read_word(&caller, to_ptr) else {
+                        return 2;
+                    };
+                    let Some(to) = decode_address(&to_word) else {
+                        return 2;
+                    };
+                    let Some(amount) = read_word(&caller, amount_ptr) else {
+                        return 2;
+                    };
+                    let host = caller.data();
+                    match ivory_ledger::mint(
+                        &host.state,
+                        host.address,
+                        H256::from_bytes(asset),
+                        to,
+                        U256::from_be_bytes(amount),
+                    ) {
+                        Ok(()) => 0,
+                        Err(err) => ledger_code(err),
+                    }
+                },
+            )
+            .map_err(|e| VmError::Instantiate(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "ledger_burn",
+                |caller: Caller<'_, Host>, asset_ptr: i32, from_ptr: i32, amount_ptr: i32| -> i32 {
+                    let Some(asset) = read_word(&caller, asset_ptr) else {
+                        return 2;
+                    };
+                    let Some(from_word) = read_word(&caller, from_ptr) else {
+                        return 2;
+                    };
+                    let Some(from) = decode_address(&from_word) else {
+                        return 2;
+                    };
+                    let Some(amount) = read_word(&caller, amount_ptr) else {
+                        return 2;
+                    };
+                    let host = caller.data();
+                    match ivory_ledger::burn(
+                        &host.state,
+                        host.address,
+                        H256::from_bytes(asset),
+                        from,
+                        U256::from_be_bytes(amount),
+                    ) {
+                        Ok(()) => 0,
+                        Err(err) => ledger_code(err),
+                    }
+                },
+            )
+            .map_err(|e| VmError::Instantiate(e.to_string()))?;
+
         let instance = linker
             .instantiate(&mut store, &module)
             .map_err(|e| VmError::Instantiate(e.to_string()))?
@@ -201,10 +520,6 @@ impl WasmVm {
     }
 }
 
-fn remaining_fuel(store: &Store<Host>, gas_limit: u64) -> u64 {
-    if gas_limit == 0 {
-        0
-    } else {
-        store.get_fuel().unwrap_or(0)
-    }
+fn remaining_fuel(store: &Store<Host>, _gas_limit: u64) -> u64 {
+    store.get_fuel().unwrap_or(0)
 }

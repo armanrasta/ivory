@@ -45,14 +45,22 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<RpcState>) {
                 };
                 match msg {
                     Message::Text(text) => {
-                        let response = handle_ws_message(&state, &text, &mut subs, &mut next_id);
+                        let response =
+                            handle_ws_message(Arc::clone(&state), &text, &mut subs, &mut next_id)
+                                .await;
                         if sender.send(Message::Text(response)).await.is_err() {
                             break;
                         }
                     }
                     Message::Binary(data) => {
                         if let Ok(text) = String::from_utf8(data) {
-                            let response = handle_ws_message(&state, &text, &mut subs, &mut next_id);
+                            let response = handle_ws_message(
+                                Arc::clone(&state),
+                                &text,
+                                &mut subs,
+                                &mut next_id,
+                            )
+                            .await;
                             if sender.send(Message::Text(response)).await.is_err() {
                                 break;
                             }
@@ -90,8 +98,8 @@ pub async fn handle_socket(socket: WebSocket, state: Arc<RpcState>) {
     }
 }
 
-fn handle_ws_message(
-    state: &RpcState,
+async fn handle_ws_message(
+    state: Arc<RpcState>,
     text: &str,
     subs: &mut HashMap<String, SubKind>,
     next_id: &mut u64,
@@ -110,7 +118,13 @@ fn handle_ws_message(
     let response = match request.method.as_str() {
         "eth_subscribe" => subscribe(request.id, &request.params, subs, next_id),
         "eth_unsubscribe" => unsubscribe(request.id, &request.params, subs),
-        _ => dispatch(state, request),
+        _ => match tokio::task::spawn_blocking(move || dispatch(&state, request)).await {
+            Ok(response) => response,
+            Err(e) => JsonRpcResponse::error(
+                Value::Null,
+                JsonRpcError::internal_error(&format!("dispatch task failed: {e}")),
+            ),
+        },
     };
     serde_json::to_string(&response).unwrap_or_default()
 }
@@ -165,11 +179,7 @@ fn unsubscribe(id: Value, params: &Value, subs: &mut HashMap<String, SubKind>) -
 fn notifications_for(subs: &HashMap<String, SubKind>, event: &RpcEvent) -> Vec<String> {
     let mut out = Vec::new();
     for (sub_id, kind) in subs {
-        let result = match (kind, event) {
-            (SubKind::NewHeads, RpcEvent::NewHead { .. }) => Some(head_json(event)),
-            (SubKind::NewPendingTx, RpcEvent::NewPendingTx { hash }) => {
-                Some(Value::String(hash.to_hex()))
-            }
+        match (kind, event) {
             (
                 SubKind::Logs { address },
                 RpcEvent::NewLogs {
@@ -177,24 +187,38 @@ fn notifications_for(subs: &HashMap<String, SubKind>, event: &RpcEvent) -> Vec<S
                     block_number,
                     block_hash,
                 },
-            ) => Some(logs_json(logs, *address, *block_number, *block_hash)),
-            _ => None,
-        };
-        if let Some(result) = result {
-            let note = json!({
-                "jsonrpc": "2.0",
-                "method": "eth_subscription",
-                "params": {
-                    "subscription": sub_id,
-                    "result": result,
+            ) => {
+                for log in logs {
+                    if address.is_some_and(|a| log.address != a) {
+                        continue;
+                    }
+                    push_note(&mut out, sub_id, log_json(log, *block_number, *block_hash));
                 }
-            });
-            if let Ok(s) = serde_json::to_string(&note) {
-                out.push(s);
             }
+            (SubKind::NewHeads, RpcEvent::NewHead { .. }) => {
+                push_note(&mut out, sub_id, head_json(event));
+            }
+            (SubKind::NewPendingTx, RpcEvent::NewPendingTx { hash }) => {
+                push_note(&mut out, sub_id, Value::String(hash.to_hex()));
+            }
+            _ => {}
         }
     }
     out
+}
+
+fn push_note(out: &mut Vec<String>, sub_id: &str, result: Value) {
+    let note = json!({
+        "jsonrpc": "2.0",
+        "method": "eth_subscription",
+        "params": {
+            "subscription": sub_id,
+            "result": result,
+        }
+    });
+    if let Ok(s) = serde_json::to_string(&note) {
+        out.push(s);
+    }
 }
 
 fn head_json(event: &RpcEvent) -> Value {
@@ -223,26 +247,14 @@ fn head_json(event: &RpcEvent) -> Value {
     })
 }
 
-fn logs_json(
-    logs: &[ivory_core::Log],
-    filter: Option<Address>,
-    block_number: u64,
-    block_hash: ivory_primitives::H256,
-) -> Value {
-    let items: Vec<Value> = logs
-        .iter()
-        .filter(|l| filter.is_none_or(|a| l.address == a))
-        .map(|l| {
-            json!({
-                "address": l.address.to_hex(),
-                "topics": l.topics.iter().map(|t| t.to_hex()).collect::<Vec<_>>(),
-                "data": format!("0x{}", hex::encode(l.data.as_slice())),
-                "blockNumber": encode_qty(block_number),
-                "blockHash": block_hash.to_hex(),
-            })
-        })
-        .collect();
-    Value::Array(items)
+fn log_json(log: &ivory_core::Log, block_number: u64, block_hash: ivory_primitives::H256) -> Value {
+    json!({
+        "address": log.address.to_hex(),
+        "topics": log.topics.iter().map(|t| t.to_hex()).collect::<Vec<_>>(),
+        "data": format!("0x{}", hex::encode(log.data.as_slice())),
+        "blockNumber": encode_qty(block_number),
+        "blockHash": block_hash.to_hex(),
+    })
 }
 
 fn encode_qty(n: u64) -> String {

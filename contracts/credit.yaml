@@ -1,0 +1,4 @@
+name: credit
+schema: app.v1
+description: Reference credit policy contract using the generic ledger primitives.
+source: credit.wat

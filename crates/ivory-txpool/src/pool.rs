@@ -190,6 +190,57 @@ impl TransactionPool {
         Some(entry)
     }
 
+    /// Set the expected nonce for a sender without pending transactions.
+    pub fn set_nonce(&self, sender: Address, nonce: u64) {
+        self.next_nonce.insert(sender, nonce);
+    }
+
+    /// Rebuild a sender's pending queue from `chain_nonce`.
+    ///
+    /// Existing pending transactions for `sender` and any reorged `readded`
+    /// transactions are kept only when they form a contiguous nonce sequence
+    /// starting at `chain_nonce`.
+    pub fn reconcile_sender(&self, sender: Address, chain_nonce: u64, readded: Vec<Transaction>) {
+        let mut kept: Vec<PendingTx> = self
+            .pending
+            .iter()
+            .filter(|entry| entry.value().tx.from == sender)
+            .map(|entry| entry.value().clone())
+            .collect();
+        for entry in &kept {
+            self.remove(&entry.hash);
+        }
+        self.per_sender.remove(&sender);
+        self.next_nonce.insert(sender, chain_nonce);
+
+        kept.sort_by_key(|entry| entry.tx.nonce);
+        let mut incoming: Vec<PendingTx> = readded
+            .into_iter()
+            .map(|tx| PendingTx {
+                hash: tx.hash(),
+                tx,
+                origin: TxOrigin::Local,
+                added_at_ms: 0,
+            })
+            .collect();
+        incoming.sort_by_key(|entry| entry.tx.nonce);
+        kept.extend(incoming);
+        kept.sort_by_key(|entry| entry.tx.nonce);
+
+        let mut seen = std::collections::HashSet::new();
+        for entry in kept {
+            if entry.tx.nonce < chain_nonce || !seen.insert(entry.hash) {
+                continue;
+            }
+            if self
+                .add_transaction_at(entry.tx, entry.origin, entry.added_at_ms)
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+
     /// Drop all pending txs. Does not reset nonce trackers.
     pub fn clear_pending(&self) {
         self.pending.clear();
@@ -458,6 +509,54 @@ mod tests {
             pool.add_transaction(t, TxOrigin::Local),
             Err(TxPoolError::InvalidSignature)
         );
+    }
+
+    #[test]
+    fn set_nonce_advances_chain_tracker() {
+        let pool = TransactionPool::new();
+        let a = addr_of(1);
+        pool.set_nonce(a, 5);
+        assert_eq!(pool.expected_nonce(&a), 5);
+        assert_eq!(
+            pool.add_transaction(default_tx(1, 4), TxOrigin::Local),
+            Err(TxPoolError::NonceTooLow {
+                expected: 5,
+                got: 4
+            })
+        );
+        assert_eq!(
+            pool.add_transaction(default_tx(1, 6), TxOrigin::Local),
+            Err(TxPoolError::NonceGap {
+                expected: 5,
+                got: 6
+            })
+        );
+        pool.add_transaction(default_tx(1, 5), TxOrigin::Local)
+            .unwrap();
+        assert_eq!(pool.expected_nonce(&a), 6);
+    }
+
+    #[test]
+    fn reconcile_drops_included_and_readds_reorged() {
+        let pool = TransactionPool::new();
+        let a = addr_of(1);
+        pool.add_transaction(default_tx(1, 0), TxOrigin::Local)
+            .unwrap();
+        pool.reconcile_sender(a, 1, Vec::new());
+        assert_eq!(pool.pending_count(), 0);
+        assert_eq!(pool.expected_nonce(&a), 1);
+        pool.add_transaction(default_tx(1, 1), TxOrigin::Local)
+            .unwrap();
+
+        // Reorg back to before nonce 0: drop nonce 1, re-add nonce 0, accept order 0 then 1.
+        pool.add_transaction(default_tx(1, 2), TxOrigin::Local)
+            .unwrap();
+        pool.reconcile_sender(a, 0, vec![default_tx(1, 0)]);
+        assert_eq!(pool.expected_nonce(&a), 3);
+        assert_eq!(pool.pending_count(), 3);
+        assert!(pool.contains(&default_tx(1, 0).hash()));
+        assert!(pool.contains(&default_tx(1, 1).hash()));
+        assert!(pool.contains(&default_tx(1, 2).hash()));
     }
 
     #[test]

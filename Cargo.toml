@@ -8,6 +8,7 @@ members = [
     "crates/ivory-crypto",
     "crates/ivory-core",
     "crates/ivory-state",
+    "crates/ivory-ledger",
     "crates/ivory-executor",
     "crates/ivory-consensus",
     "crates/ivory-chain",
@@ -45,6 +46,7 @@ ivory-primitives = { path = "crates/ivory-primitives" }
 ivory-crypto = { path = "crates/ivory-crypto" }
 ivory-core = { path = "crates/ivory-core" }
 ivory-state = { path = "crates/ivory-state" }
+ivory-ledger = { path = "crates/ivory-ledger" }
 ivory-executor = { path = "crates/ivory-executor" }
 ivory-consensus = { path = "crates/ivory-consensus" }
 ivory-chain = { path = "crates/ivory-chain" }

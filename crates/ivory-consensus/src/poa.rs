@@ -72,7 +72,7 @@ impl PoAConsensus {
         if config.validators.is_empty() {
             return Err(ConsensusError::EmptyValidatorSet);
         }
-        if config.required_signatures == 0 {
+        if config.required_signatures == 0 || config.required_signatures > config.validators.len() {
             return Err(ConsensusError::InvalidSeal);
         }
         Ok(Self { config })
@@ -162,6 +162,12 @@ impl ConsensusEngine for PoAConsensus {
         }
         if address_from_secret(secret) != *miner {
             return Err(ConsensusError::NotValidator);
+        }
+        if self.config.required_signatures > 1 {
+            return Err(ConsensusError::InsufficientSeals {
+                expected: self.config.required_signatures,
+                got: 1,
+            });
         }
         header.miner = *miner;
         header.extra_data = ivory_primitives::Bytes::new();
@@ -363,7 +369,14 @@ mod tests {
         poa.validate_header(&h, None).unwrap();
 
         let mut short = header(addr(1), 10, Bytes::new());
-        poa.seal_header(&mut short, &addr(1), &sk(1)).unwrap();
+        assert_eq!(
+            poa.seal_header(&mut short, &addr(1), &sk(1)),
+            Err(ConsensusError::InsufficientSeals {
+                expected: 2,
+                got: 1
+            })
+        );
+        short.extra_data = encode_seals(1).unwrap();
         assert_eq!(
             poa.validate_header(&short, None),
             Err(ConsensusError::InsufficientSeals {

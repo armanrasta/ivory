@@ -78,11 +78,12 @@ impl BlockProducer {
 
         let mut ctx = ExecutionContext::new(parent.header.number.saturating_add(1), timestamp);
         ctx.beneficiary = miner;
+        let exec = executor.with_block_gas_limit(self.gas_limit);
 
         let mut included: Vec<Transaction> = Vec::new();
         let mut receipts: Vec<Receipt> = Vec::new();
         for tx in pending {
-            match executor.execute_transaction(&tx, &mut ctx) {
+            match exec.execute_transaction(&tx, &mut ctx) {
                 Ok(out) => {
                     included.push(tx);
                     receipts.push(out.receipt);
@@ -98,7 +99,7 @@ impl BlockProducer {
             miner,
             gas_limit: self.gas_limit,
             gas_used: ctx.gas_used,
-            state_root: executor.state().root_hash(),
+            state_root: exec.state().root_hash(),
             transactions_root: list_root(&included),
             receipts_root: list_root(&receipts),
             difficulty: U256::ZERO,
@@ -304,6 +305,44 @@ mod tests {
             .unwrap();
         assert_eq!(block.transactions.len(), 1);
         assert_eq!(exec.state().get_account(&from).unwrap().nonce, 1);
+    }
+
+    #[test]
+    fn produce_skips_trapping_call_without_dirty_state() {
+        let state = StateDB::new();
+        let bad = addr(1);
+        let good = addr(2);
+        state.set_account(bad, funded(1_000_000));
+        state.set_account(good, funded(1_000_000));
+        state.set_code(addr(3), Bytes::from_slice(&[0x00, 0x01, 0x02]));
+        let pool = TransactionPool::new();
+        pool.add_transaction(transfer(1, 3, 0), TxOrigin::Local)
+            .unwrap();
+        pool.add_transaction(transfer(2, 4, 0), TxOrigin::Local)
+            .unwrap();
+        let exec = Executor::new(state);
+        let parent = genesis_block();
+        let miner_key = miner_sk();
+        let block = BlockProducer::new()
+            .produce_block(params(
+                &parent,
+                &pool,
+                &exec,
+                &poa(),
+                miner(),
+                &miner_key,
+                2,
+            ))
+            .unwrap();
+        assert_eq!(block.transactions.len(), 1);
+        assert_eq!(block.transactions[0].from, good);
+        assert_eq!(exec.state().get_account(&bad).unwrap().nonce, 0);
+        assert_eq!(
+            exec.state().get_account(&bad).unwrap().balance,
+            U256::from(1_000_000u64)
+        );
+        assert_eq!(exec.state().root_hash(), block.header.state_root);
+        assert!(block.validate().is_ok());
     }
 
     #[test]

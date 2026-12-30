@@ -16,6 +16,8 @@ path = "src/lib.rs"
 
 [dependencies]
 ivory-core = { workspace = true }
+ivory-consensus = { workspace = true }
+ivory-crypto = { workspace = true }
 ivory-primitives = { workspace = true }
 clap = { workspace = true }
 anyhow = { workspace = true }

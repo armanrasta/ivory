@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use ivory_consensus::{ConsensusEngine, PoAConsensus};
 use ivory_core::{Block, BlockHeader, Transaction};
-use ivory_primitives::H256;
+use ivory_primitives::{Address, H256};
 use ivory_state::StateDB;
 use parking_lot::RwLock;
 
@@ -19,6 +19,19 @@ pub struct TxLocation {
     pub block_number: u64,
     /// Index in `block.transactions`.
     pub index: usize,
+}
+
+/// Contract deployment indexed from canonical receipts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContractDeployment {
+    /// Created contract address.
+    pub address: Address,
+    /// Containing block hash.
+    pub block_hash: H256,
+    /// Block number.
+    pub block_number: u64,
+    /// Deployment transaction hash.
+    pub tx_hash: H256,
 }
 
 /// Result of inserting a block into [`BlockStore`].
@@ -44,6 +57,7 @@ pub struct BlockStore {
     head: RwLock<Option<H256>>,
     snapshots: RwLock<HashMap<H256, StateDB>>,
     tx_index: RwLock<HashMap<H256, TxLocation>>,
+    deployments: RwLock<Vec<ContractDeployment>>,
     consensus: PoAConsensus,
 }
 
@@ -57,6 +71,7 @@ impl BlockStore {
             head: RwLock::new(None),
             snapshots: RwLock::new(HashMap::new()),
             tx_index: RwLock::new(HashMap::new()),
+            deployments: RwLock::new(Vec::new()),
             consensus,
         }
     }
@@ -102,6 +117,20 @@ impl BlockStore {
         self.snapshots.read().get(hash).map(StateDB::fork)
     }
 
+    /// Read-only shared view of the snapshot recorded after `hash` was applied.
+    ///
+    /// Callers must fork before mutating.
+    #[must_use]
+    pub fn state_view_at(&self, hash: &H256) -> Option<StateDB> {
+        self.snapshots.read().get(hash).cloned()
+    }
+
+    /// Canonical contract deployments in block/transaction order.
+    #[must_use]
+    pub fn contract_deployments(&self) -> Vec<ContractDeployment> {
+        self.deployments.read().clone()
+    }
+
     /// Store a deep copy of `state` keyed by block hash.
     pub fn record_state(&self, hash: H256, state: StateDB) {
         self.snapshots.write().insert(hash, state.fork());
@@ -119,6 +148,10 @@ impl BlockStore {
                 block.receipts.clear();
             }
         }
+        drop(by_hash);
+        self.tx_index
+            .write()
+            .retain(|_, loc| loc.block_number >= keep_from);
     }
 
     /// Drop snapshots that are not on the canonical path.
@@ -192,6 +225,54 @@ impl BlockStore {
         self.insert_validated(block)
     }
 
+    /// Validate a candidate block against chain context without inserting it.
+    ///
+    /// # Errors
+    ///
+    /// Same parent/number/consensus/body checks as [`Self::insert_block`].
+    pub fn validate_block(&self, block: &Block) -> Result<(), ChainError> {
+        if block.header.number == 0 {
+            if block.header.parent_hash != H256::ZERO {
+                return Err(ChainError::InvalidGenesis);
+            }
+            self.consensus.validate_header(&block.header, None)?;
+            block.validate()?;
+            return Ok(());
+        }
+        let parent = self
+            .get_block(&block.header.parent_hash)
+            .ok_or(ChainError::UnknownParent)?;
+        let expected = parent.header.number.saturating_add(1);
+        if block.header.number != expected {
+            return Err(ChainError::InvalidBlockNumber {
+                expected,
+                got: block.header.number,
+            });
+        }
+        self.consensus
+            .validate_header(&block.header, Some(&parent.header))?;
+        block.validate()?;
+        Ok(())
+    }
+
+    /// Validate an orphan candidate without parent context.
+    ///
+    /// # Errors
+    ///
+    /// Consensus, body-root, or transaction-signature failures.
+    pub fn validate_orphan(&self, block: &Block) -> Result<(), ChainError> {
+        if block.header.number == 0 {
+            return Err(ChainError::InvalidGenesis);
+        }
+        self.consensus.validate_header(&block.header, None)?;
+        block.validate()?;
+        for tx in &block.transactions {
+            ivory_crypto::recover_sender(tx)
+                .map_err(|_| ChainError::InvalidTransactionSignature(tx.hash()))?;
+        }
+        Ok(())
+    }
+
     /// Insert a descendant of a known parent.
     ///
     /// Updates the canonical head when this block’s height is greater than the
@@ -204,20 +285,7 @@ impl BlockStore {
         if block.header.number == 0 {
             return self.insert_genesis(block);
         }
-        let parent_hash = block.header.parent_hash;
-        let parent = self
-            .get_block(&parent_hash)
-            .ok_or(ChainError::UnknownParent)?;
-        let expected = parent.header.number.saturating_add(1);
-        if block.header.number != expected {
-            return Err(ChainError::InvalidBlockNumber {
-                expected,
-                got: block.header.number,
-            });
-        }
-        self.consensus
-            .validate_header(&block.header, Some(&parent.header))?;
-        block.validate()?;
+        self.validate_block(&block)?;
         self.insert_validated(block)
     }
 
@@ -256,18 +324,32 @@ impl BlockStore {
             return Err(ChainError::DuplicateBlock);
         }
         let number = block.header.number;
+        let parent_hash = block.header.parent_hash;
         let old_head = *self.head.read();
-        self.by_hash.write().insert(hash, block);
-        self.maybe_update_canonical(hash, number);
+        {
+            let mut by_hash = self.by_hash.write();
+            if by_hash.contains_key(&hash) {
+                return Err(ChainError::DuplicateBlock);
+            }
+            by_hash.insert(hash, block);
+        }
+        let head_moved = match self.maybe_update_canonical(hash, number) {
+            Some(new_head) => new_head,
+            None => old_head.expect("head exists when canonical copy not taken"),
+        };
         let new_head = self.head().expect("head after insert");
-        let head_changed = old_head != Some(new_head);
-        let ancestor = match old_head {
-            None => hash,
-            Some(old) if !head_changed => old,
-            Some(old) => self.common_ancestor(old, new_head).unwrap_or(hash),
+        let head_changed = old_head != Some(new_head) && head_moved == new_head;
+        let ancestor = if head_changed {
+            match old_head {
+                None => hash,
+                Some(old) if parent_hash == old => old,
+                Some(old) => self.common_ancestor(old, new_head).unwrap_or(hash),
+            }
+        } else {
+            old_head.unwrap_or(new_head)
         };
         if head_changed {
-            self.rebuild_tx_index();
+            self.apply_canonical_change(old_head, new_head, ancestor);
         }
         Ok(InsertOutcome {
             hash,
@@ -278,34 +360,117 @@ impl BlockStore {
         })
     }
 
-    fn rebuild_tx_index(&self) {
-        let mut idx = HashMap::new();
-        let Some(head) = self.head_block() else {
-            *self.tx_index.write() = idx;
+    fn apply_canonical_change(&self, old_head: Option<H256>, new_head: H256, ancestor: H256) {
+        let Some(old_head) = old_head else {
+            {
+                let mut by_number = self.by_number.write();
+                by_number.insert(0, new_head);
+            }
+            let mut tx_index = self.tx_index.write();
+            self.index_block_txs(&mut tx_index, &new_head);
+            drop(tx_index);
+            let mut deployments = self.deployments.write();
+            self.index_block_deployments(&mut deployments, &new_head);
             return;
         };
-        for n in 0..=head.header.number {
-            let Some(block) = self.get_block_by_number(n) else {
-                continue;
-            };
-            let hash = block.hash();
-            for (index, tx) in block.transactions.iter().enumerate() {
-                idx.insert(
-                    tx.hash(),
-                    TxLocation {
-                        block_hash: hash,
-                        block_number: n,
-                        index,
-                    },
-                );
+        let ancestor_number = self
+            .get_block(&ancestor)
+            .map(|b| b.header.number)
+            .unwrap_or(0);
+        let old_suffix = self.suffix_to_ancestor(old_head, ancestor, ancestor_number);
+        let new_suffix = self.suffix_to_ancestor(new_head, ancestor, ancestor_number);
+        let mut tx_index = self.tx_index.write();
+        for (_, hash) in &old_suffix {
+            if let Some(block) = self.get_block(hash) {
+                for tx in &block.transactions {
+                    tx_index.remove(&tx.hash());
+                }
             }
         }
-        *self.tx_index.write() = idx;
+        for (_, hash) in &new_suffix {
+            self.index_block_txs(&mut tx_index, hash);
+        }
+        drop(tx_index);
+        {
+            let mut deployments = self.deployments.write();
+            let old_hashes: std::collections::HashSet<H256> =
+                old_suffix.iter().map(|(_, h)| *h).collect();
+            deployments.retain(|deployment| !old_hashes.contains(&deployment.block_hash));
+            for (_, hash) in &new_suffix {
+                self.index_block_deployments(&mut deployments, hash);
+            }
+        }
+        let mut by_number = self.by_number.write();
+        for (n, _) in &old_suffix {
+            by_number.remove(n);
+        }
+        for (n, hash) in &new_suffix {
+            by_number.insert(*n, *hash);
+        }
     }
 
-    fn maybe_update_canonical(&self, hash: H256, number: u64) {
-        let current = *self.head.read();
-        let take = match current {
+    fn suffix_to_ancestor(
+        &self,
+        tip: H256,
+        ancestor: H256,
+        ancestor_number: u64,
+    ) -> Vec<(u64, H256)> {
+        let mut suffix = Vec::new();
+        let mut cursor = Some(tip);
+        while let Some(hash) = cursor {
+            if hash == ancestor {
+                break;
+            }
+            let Some(block) = self.get_block(&hash) else {
+                break;
+            };
+            if block.header.number < ancestor_number {
+                break;
+            }
+            suffix.push((block.header.number, hash));
+            cursor = Some(block.header.parent_hash);
+        }
+        suffix.reverse();
+        suffix
+    }
+
+    fn index_block_txs(&self, tx_index: &mut HashMap<H256, TxLocation>, hash: &H256) {
+        let Some(block) = self.get_block(hash) else {
+            return;
+        };
+        let number = block.header.number;
+        for (index, tx) in block.transactions.iter().enumerate() {
+            tx_index.insert(
+                tx.hash(),
+                TxLocation {
+                    block_hash: *hash,
+                    block_number: number,
+                    index,
+                },
+            );
+        }
+    }
+
+    fn index_block_deployments(&self, deployments: &mut Vec<ContractDeployment>, hash: &H256) {
+        let Some(block) = self.get_block(hash) else {
+            return;
+        };
+        let block_number = block.header.number;
+        for (tx, receipt) in block.transactions.iter().zip(block.receipts.iter()) {
+            if tx.is_create() && receipt.status {
+                deployments.push(ContractDeployment {
+                    address: Address::create(&tx.from, tx.nonce),
+                    block_hash: *hash,
+                    block_number,
+                    tx_hash: tx.hash(),
+                });
+            }
+        }
+    }
+
+    fn maybe_update_canonical(&self, hash: H256, number: u64) -> Option<H256> {
+        let mut head = self.head.write();
+        let take = match *head {
             None => true,
             Some(head_hash) => {
                 let head_num = {
@@ -318,33 +483,11 @@ impl BlockStore {
                 number > head_num || (number == head_num && hash < head_hash)
             }
         };
-        if !take {
-            return;
-        }
-        *self.head.write() = Some(hash);
-        self.rebuild_canonical(hash);
-    }
-
-    fn rebuild_canonical(&self, tip: H256) {
-        let mut path = Vec::new();
-        let mut cur = Some(tip);
-        {
-            let by_hash = self.by_hash.read();
-            while let Some(h) = cur {
-                let Some(block) = by_hash.get(&h) else {
-                    break;
-                };
-                path.push((block.header.number, h));
-                if block.header.number == 0 {
-                    break;
-                }
-                cur = Some(block.header.parent_hash);
-            }
-        }
-        let mut by_number = self.by_number.write();
-        by_number.clear();
-        for (n, h) in path {
-            by_number.insert(n, h);
+        if take {
+            *head = Some(hash);
+            Some(hash)
+        } else {
+            None
         }
     }
 }

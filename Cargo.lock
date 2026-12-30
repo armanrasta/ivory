@@ -2129,6 +2129,7 @@ version = "0.1.0"
 dependencies = [
  "ivory-core",
  "ivory-crypto",
+ "ivory-ledger",
  "ivory-primitives",
  "ivory-state",
  "ivory-txpool",
@@ -2149,13 +2150,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ivory-ledger"
+version = "0.1.0"
+dependencies = [
+ "ivory-primitives",
+ "ivory-state",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ivory-light"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
  "hex",
+ "ivory-consensus",
  "ivory-core",
+ "ivory-crypto",
  "ivory-primitives",
  "serde_json",
  "thiserror 1.0.69",
@@ -2206,6 +2218,7 @@ dependencies = [
  "ivory-core",
  "ivory-crypto",
  "ivory-executor",
+ "ivory-ledger",
  "ivory-primitives",
  "ivory-state",
  "ivory-txpool",
@@ -2263,6 +2276,7 @@ name = "ivory-vm"
 version = "0.1.0"
 dependencies = [
  "ivory-core",
+ "ivory-ledger",
  "ivory-primitives",
  "ivory-state",
  "thiserror 1.0.69",

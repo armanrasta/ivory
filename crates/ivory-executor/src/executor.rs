@@ -41,6 +41,17 @@ impl Executor {
         Self { state, gas_config }
     }
 
+    /// Copy executor config with a header-specific block gas limit.
+    #[must_use]
+    pub fn with_block_gas_limit(&self, gas_limit: u64) -> Self {
+        let mut gas_config = self.gas_config.clone();
+        gas_config.max_gas_per_block = gas_limit;
+        Self {
+            state: self.state.clone(),
+            gas_config,
+        }
+    }
+
     /// Shared state handle.
     #[must_use]
     pub fn state(&self) -> &StateDB {
@@ -49,17 +60,30 @@ impl Executor {
 
     /// Execute `tx` against `self.state`, updating `ctx.gas_used`.
     ///
-    /// Signature verification is performed at pool admission; the executor
-    /// trusts the caller (block producer / tests).
-    ///
-    /// Missing sender/recipient accounts are treated as empty (`Account::new()`).
-    /// Contract creation (`to: None`) derives `Address::create(from, nonce)`, credits
-    /// the endowment, and installs `tx.data` as runtime bytecode (no constructor).
+    /// A failed transaction leaves state unchanged.
     ///
     /// # Errors
     ///
     /// [`ExecutionError`] on nonce, balance, gas, or overflow failures.
     pub fn execute_transaction(
+        &self,
+        tx: &Transaction,
+        ctx: &mut ExecutionContext,
+    ) -> Result<ExecutionOutcome, ExecutionError> {
+        self.state.begin_transaction();
+        match self.execute_transaction_inner(tx, ctx) {
+            Ok(outcome) => {
+                self.state.commit_transaction();
+                Ok(outcome)
+            }
+            Err(err) => {
+                self.state.rollback_transaction();
+                Err(err)
+            }
+        }
+    }
+
+    fn execute_transaction_inner(
         &self,
         tx: &Transaction,
         ctx: &mut ExecutionContext,
@@ -170,6 +194,20 @@ impl Executor {
     ///
     /// [`ExecutionError`] on balance, gas, overflow, or VM failures.
     pub fn simulate(&self, req: SimulateRequest) -> Result<SimulateOutcome, ExecutionError> {
+        self.state.begin_transaction();
+        match self.simulate_inner(req) {
+            Ok(outcome) => {
+                self.state.commit_transaction();
+                Ok(outcome)
+            }
+            Err(err) => {
+                self.state.rollback_transaction();
+                Err(err)
+            }
+        }
+    }
+
+    fn simulate_inner(&self, req: SimulateRequest) -> Result<SimulateOutcome, ExecutionError> {
         let gas = if req.gas == 0 { 10_000_000 } else { req.gas };
         let intrinsic = compute_intrinsic_gas_len(req.data.len(), &self.gas_config);
         let mut meter = GasMeter::new(gas, intrinsic)?;
@@ -326,6 +364,29 @@ mod tests {
             signature: Signature::zero(),
             public_key: PublicKey::zero(),
         }
+    }
+
+    fn credit_call_tx(
+        from: Address,
+        to: Address,
+        nonce: u64,
+        op: u8,
+        words: &[[u8; 32]],
+        gas: u64,
+    ) -> Transaction {
+        let mut data = vec![op];
+        for word in words {
+            data.extend_from_slice(word);
+        }
+        let mut tx = transfer_tx(from, to, nonce, 0, gas, 1);
+        tx.data = Bytes::from_vec(data);
+        tx
+    }
+
+    fn addr_word(address: Address) -> [u8; 32] {
+        let mut word = [0u8; 32];
+        word[12..].copy_from_slice(address.as_bytes());
+        word
     }
 
     #[test]
@@ -730,6 +791,126 @@ mod tests {
     }
 
     #[test]
+    fn credit_contract_uses_generic_ledger_and_rolls_back_traps() {
+        let wasm = wat::parse_str(include_str!("../../../contracts/credit.wat")).unwrap();
+        let state = StateDB::new();
+        let admin = addr(1);
+        let holder = addr(2);
+        let outsider = addr(3);
+        let contract = addr(9);
+        state.set_account(admin, funded(0, 1_000_000_000));
+        state.set_account(holder, funded(0, 1_000_000_000));
+        state.set_account(outsider, funded(0, 1_000_000_000));
+        state.set_code(contract, Bytes::from_vec(wasm));
+        let asset = H256::from_bytes([0xAA; 32]);
+        let exec = Executor::new(state.clone());
+        let mut ctx = ExecutionContext::new(1, 0);
+
+        // First call bootstraps admin and mints 500 to admin.
+        let mint = credit_call_tx(
+            admin,
+            contract,
+            0,
+            1,
+            &[
+                asset.to_bytes(),
+                addr_word(admin),
+                U256::from(500u64).to_be_bytes(),
+            ],
+            500_000,
+        );
+        let out = exec.execute_transaction(&mint, &mut ctx).unwrap();
+        assert!(out.receipt.status);
+        assert_eq!(
+            ivory_ledger::balance(&state, contract, asset, admin),
+            U256::from(500u64)
+        );
+        assert_eq!(
+            ivory_ledger::supply(&state, contract, asset),
+            U256::from(500u64)
+        );
+
+        // Transfer 100 from the admin caller to holder.
+        let transfer = credit_call_tx(
+            admin,
+            contract,
+            1,
+            2,
+            &[
+                asset.to_bytes(),
+                addr_word(holder),
+                U256::from(100u64).to_be_bytes(),
+            ],
+            500_000,
+        );
+        exec.execute_transaction(&transfer, &mut ctx).unwrap();
+        assert_eq!(
+            ivory_ledger::balance(&state, contract, asset, admin),
+            U256::from(400u64)
+        );
+        assert_eq!(
+            ivory_ledger::balance(&state, contract, asset, holder),
+            U256::from(100u64)
+        );
+
+        // Non-admin mint traps and changes nothing.
+        let outsider_mint = credit_call_tx(
+            outsider,
+            contract,
+            0,
+            1,
+            &[
+                asset.to_bytes(),
+                addr_word(outsider),
+                U256::from(1u64).to_be_bytes(),
+            ],
+            500_000,
+        );
+        assert!(matches!(
+            exec.execute_transaction(&outsider_mint, &mut ctx),
+            Err(ExecutionError::Vm(_))
+        ));
+        assert_eq!(
+            ivory_ledger::balance(&state, contract, asset, outsider),
+            U256::ZERO
+        );
+        assert_eq!(
+            ivory_ledger::supply(&state, contract, asset),
+            U256::from(500u64)
+        );
+        assert_eq!(state.get_account(&outsider).unwrap().nonce, 0);
+
+        // A ledger write followed by a trap is rolled back too.
+        let trap_wasm = wat::parse_str(
+            r#"(module
+              (import "env" "ledger_set" (func $set (param i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 0) "\01")
+              (data (i32.const 32) "\02")
+              (func (export "call") (result i32)
+                (drop (call $set (i32.const 0) (i32.const 32)))
+                unreachable
+              )
+            )"#,
+        )
+        .unwrap();
+        let trap_contract = addr(8);
+        state.set_code(trap_contract, Bytes::from_vec(trap_wasm));
+        let trap_tx = credit_call_tx(admin, trap_contract, 2, 0, &[], 500_000);
+        assert!(matches!(
+            exec.execute_transaction(&trap_tx, &mut ctx),
+            Err(ExecutionError::Vm(_))
+        ));
+        let mut key = [0u8; 32];
+        key[0] = 1;
+        assert_eq!(
+            ivory_ledger::entry_get(&state, trap_contract, H256::from_bytes(key)),
+            None
+        );
+        assert_eq!(state.get_account(&admin).unwrap().nonce, 2);
+    }
+
+    #[test]
     fn invalid_contract_wasm_is_vm_error() {
         let state = StateDB::new();
         state.set_account(addr(1), funded(0, 1_000_000));
@@ -740,6 +921,25 @@ mod tests {
             exec.execute_transaction(&transfer_tx(addr(1), addr(2), 0, 0, 21_000, 1), &mut ctx),
             Err(ExecutionError::Vm(_))
         ));
+        assert_eq!(exec.state().get_account(&addr(1)).unwrap().nonce, 0);
+        assert_eq!(
+            exec.state().get_account(&addr(1)).unwrap().balance,
+            U256::from(1_000_000u64)
+        );
+        assert_eq!(ctx.gas_used, 0);
+    }
+
+    #[test]
+    fn block_gas_limit_uses_header_value() {
+        let state = StateDB::new();
+        state.set_account(addr(1), funded(0, 1_000_000));
+        let exec = Executor::new(state).with_block_gas_limit(20_000);
+        let mut ctx = ExecutionContext::new(1, 0);
+        assert_eq!(
+            exec.execute_transaction(&transfer_tx(addr(1), addr(2), 0, 1, 21_000, 1), &mut ctx),
+            Err(ExecutionError::BlockGasLimitExceeded)
+        );
+        assert_eq!(exec.state().get_account(&addr(1)).unwrap().nonce, 0);
     }
 
     #[test]

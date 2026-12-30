@@ -155,23 +155,42 @@ async fn auth_mw(
     next: Next,
 ) -> impl IntoResponse {
     let path = request.uri().path();
-    if path == "/livez" || path == "/readyz" || path == "/metrics" {
+    if path == "/livez" || path == "/readyz" {
         return next.run(request).await;
     }
     if let Some(expected) = &state.token {
-        let ok = request
+        let header_token = request
             .headers()
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| {
-                v.strip_prefix("Bearer ")
-                    .is_some_and(|got| got == expected.as_str())
-            });
+            .and_then(|v| v.strip_prefix("Bearer "));
+        let query_token = if request.method() == axum::http::Method::GET {
+            request
+                .uri()
+                .query()
+                .and_then(|q| q.split('&').find_map(|p| p.strip_prefix("token=")))
+        } else {
+            None
+        };
+        let ok = header_token
+            .or(query_token)
+            .is_some_and(|got| constant_time_eq(got.as_bytes(), expected.as_bytes()));
         if !ok {
             return StatusCode::UNAUTHORIZED.into_response();
         }
     }
     next.run(request).await
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 async fn panel_ui() -> impl IntoResponse {
@@ -230,7 +249,15 @@ async fn http_jsonrpc(
         .or_else(|| headers.get("x-real-ip").and_then(|v| v.to_str().ok()))
         .unwrap_or("unknown");
     tracing::info!(method = %request.method, source_ip, "rpc");
-    let response = dispatch(&state, request);
+    let blocking_state = Arc::clone(&state);
+    let response =
+        match tokio::task::spawn_blocking(move || dispatch(&blocking_state, request)).await {
+            Ok(response) => response,
+            Err(e) => JsonRpcResponse::error(
+                Value::Null,
+                JsonRpcError::internal_error(&format!("dispatch task failed: {e}")),
+            ),
+        };
     (StatusCode::OK, Json(response))
 }
 

@@ -234,6 +234,18 @@ async fn rpc_token_accepts_bearer() {
     let (status, body) = http_get(addr, "/ui", Some("s3cret")).await;
     assert_eq!(status, 200);
     assert!(body.contains("text/html"));
+    let (status, _) = http_get(addr, "/ui?token=s3cret", None).await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+async fn rpc_token_protects_metrics() {
+    let (addr, _h) = spawn_token_server("s3cret").await;
+    let (status, _) = http_get(addr, "/metrics", None).await;
+    assert_eq!(status, 401);
+    let (status, body) = http_get(addr, "/metrics", Some("s3cret")).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("ivory_head_number"), "{body}");
 }
 
 async fn post_status(addr: SocketAddr, auth: Option<&str>) -> u16 {
@@ -473,9 +485,9 @@ async fn ws_subscribe_logs_filters_address() {
         .unwrap()
         .unwrap();
     let note: serde_json::Value = serde_json::from_str(&note.into_text().unwrap()).unwrap();
-    let logs = note["params"]["result"].as_array().unwrap();
-    assert_eq!(logs.len(), 1);
-    assert_eq!(logs[0]["address"], addr.to_hex());
+    let log = &note["params"]["result"];
+    assert_eq!(log["address"], addr.to_hex());
+    assert_eq!(log["data"], "0x2a");
 }
 
 #[tokio::test]

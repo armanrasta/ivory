@@ -39,7 +39,7 @@ mod tests {
             )"#,
         );
         let out = WasmVm::new()
-            .execute(&wasm, &StateDB::new(), addr(), 0, &[])
+            .execute(&wasm, &StateDB::new(), addr(), 50_000, &[])
             .unwrap();
         assert!(out.success);
         assert_eq!(out.return_value, Some(42));
@@ -48,7 +48,7 @@ mod tests {
     #[test]
     fn invalid_wasm_errors() {
         let err = WasmVm::new()
-            .execute(&[0x00, 0x01, 0x02], &StateDB::new(), addr(), 0, &[])
+            .execute(&[0x00, 0x01, 0x02], &StateDB::new(), addr(), 50_000, &[])
             .unwrap_err();
         assert!(matches!(err, VmError::InvalidModule(_)));
     }
@@ -56,7 +56,7 @@ mod tests {
     #[test]
     fn empty_bytes_invalid() {
         assert!(matches!(
-            WasmVm::new().execute(&[], &StateDB::new(), addr(), 0, &[]),
+            WasmVm::new().execute(&[], &StateDB::new(), addr(), 50_000, &[]),
             Err(VmError::InvalidModule(_))
         ));
     }
@@ -65,7 +65,7 @@ mod tests {
     fn missing_call_export_succeeds() {
         let wasm = wat_to_wasm(r#"(module (func (export "other") (result i32) i32.const 1))"#);
         let out = WasmVm::new()
-            .execute(&wasm, &StateDB::new(), addr(), 0, &[])
+            .execute(&wasm, &StateDB::new(), addr(), 50_000, &[])
             .unwrap();
         assert!(out.success);
         assert_eq!(out.return_value, None);
@@ -75,7 +75,7 @@ mod tests {
     fn call_void_export() {
         let wasm = wat_to_wasm(r#"(module (func (export "call")))"#);
         let out = WasmVm::new()
-            .execute(&wasm, &StateDB::new(), addr(), 0, &[])
+            .execute(&wasm, &StateDB::new(), addr(), 50_000, &[])
             .unwrap();
         assert!(out.success);
         assert_eq!(out.return_value, None);
@@ -91,7 +91,7 @@ mod tests {
             )"#,
         );
         assert!(matches!(
-            WasmVm::new().execute(&wasm, &StateDB::new(), addr(), 0, &[]),
+            WasmVm::new().execute(&wasm, &StateDB::new(), addr(), 50_000, &[]),
             Err(VmError::Trap(_))
         ));
     }
@@ -109,7 +109,7 @@ mod tests {
             )"#,
         );
         let out = WasmVm::new()
-            .execute(&wasm, &StateDB::new(), addr(), 0, &[])
+            .execute(&wasm, &StateDB::new(), addr(), 50_000, &[])
             .unwrap();
         assert_eq!(out.return_value, Some(0));
     }
@@ -132,7 +132,7 @@ mod tests {
         );
         let state = StateDB::new();
         let out = WasmVm::new()
-            .execute(&wasm, &state, addr(), 0, &[])
+            .execute(&wasm, &state, addr(), 50_000, &[])
             .unwrap();
         assert_eq!(out.return_value, Some(99));
         let mut key = [0u8; 32];
@@ -157,7 +157,7 @@ mod tests {
         );
         let state = StateDB::new();
         WasmVm::new()
-            .execute(&wasm, &state, addr(), 0, &[])
+            .execute(&wasm, &state, addr(), 50_000, &[])
             .unwrap();
         let other = Address::from_bytes([8u8; 20]);
         assert_eq!(
@@ -180,7 +180,7 @@ mod tests {
             )"#,
         );
         assert!(matches!(
-            WasmVm::new().execute(&wasm, &StateDB::new(), addr(), 0, &[]),
+            WasmVm::new().execute(&wasm, &StateDB::new(), addr(), 50_000, &[]),
             Err(VmError::Export(_))
         ));
     }
@@ -196,7 +196,7 @@ mod tests {
             )"#,
         );
         assert!(matches!(
-            WasmVm::new().execute(&wasm, &StateDB::new(), addr(), 0, &[]),
+            WasmVm::new().execute(&wasm, &StateDB::new(), addr(), 50_000, &[]),
             Err(VmError::Instantiate(_))
         ));
     }
@@ -227,6 +227,29 @@ mod tests {
     }
 
     #[test]
+    fn zero_gas_does_not_run_code() {
+        let wasm = wat_to_wasm(
+            r#"(module
+              (import "env" "storage_set" (func $set (param i32 i64)))
+              (func (export "call")
+                i32.const 1
+                i64.const 99
+                call $set
+              )
+            )"#,
+        );
+        let state = StateDB::new();
+        assert!(matches!(
+            WasmVm::new().execute(&wasm, &state, addr(), 0, &[]),
+            Err(VmError::Trap(_))
+        ));
+        assert_eq!(
+            state.get_storage(&addr(), &ivory_primitives::H256::zero()),
+            U256::ZERO
+        );
+    }
+
+    #[test]
     fn calldata_first_byte() {
         let wasm = wat_to_wasm(
             r#"(module
@@ -239,7 +262,7 @@ mod tests {
             )"#,
         );
         let out = WasmVm::new()
-            .execute(&wasm, &StateDB::new(), addr(), 0, &[0x2a, 0x00])
+            .execute(&wasm, &StateDB::new(), addr(), 50_000, &[0x2a, 0x00])
             .unwrap();
         assert_eq!(out.return_value, Some(0x2a));
     }

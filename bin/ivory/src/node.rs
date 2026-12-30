@@ -8,9 +8,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use ivory_chain::{BlockProducer, BlockStore, ProduceParams, import_and_apply};
 use ivory_consensus::{ConsensusEngine, PoAConsensus};
-use ivory_core::{Account, Block, BlockHeader, empty_list_roots};
+use ivory_core::{Block, BlockHeader, empty_list_roots};
 use ivory_crypto::address_from_secret;
-use ivory_executor::{ExecutionContext, Executor};
+use ivory_executor::Executor;
 use ivory_network::{
     Multiaddr, NetworkConfig, NetworkEvent, NetworkHandle, PeerId, start as start_network,
 };
@@ -18,7 +18,6 @@ use ivory_primitives::{Address, Bytes, H256, SecretKey, U256};
 use ivory_rpc::{
     IvoryMetrics, NodeRole, RpcContext, RpcEvent, RpcHandler, RpcHttpConfig, router_with_config,
 };
-use ivory_state::StateDB;
 use ivory_txpool::{TransactionPool, TxOrigin};
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
@@ -45,6 +44,11 @@ const READ_ONLY_METHODS: &[&str] = &[
     "ivory_nodeInfo",
     "ivory_listContracts",
     "ivory_getHeaderByNumber",
+    "ivory_ledgerGet",
+    "ivory_ledgerList",
+    "ivory_ledgerBalance",
+    "ivory_ledgerSupply",
+    "ivory_ledgerAssets",
 ];
 
 /// Running node handles.
@@ -94,12 +98,7 @@ pub async fn run_node(
     let is_producer =
         cfg.role.may_produce() && local_addr == validator_addr && poa.is_validator(&local_addr);
 
-    let state = StateDB::new();
-    for (addr, bal) in genesis.parsed_alloc()? {
-        let mut acc = Account::new();
-        acc.balance = bal;
-        state.set_account(addr, acc);
-    }
+    let state = genesis.state()?;
 
     let persist = Arc::new(ChainPersist::open_with(
         &paths.chain,
@@ -123,24 +122,27 @@ pub async fn run_node(
         store.record_state(genesis_hash, state.fork());
     }
 
-    let pool = Arc::new(TransactionPool::new());
-    let executor = Arc::new(Executor::new(state.clone()));
     if let Some(head_n) = loaded_height
         && !restored_from_snapshot
     {
+        let replayed = state.fork();
         for n in 1..=head_n {
             let block = store
                 .get_block_by_number(n)
                 .with_context(|| format!("replay: missing block {n}"))?;
-            let mut ctx = ExecutionContext::new(block.header.number, block.header.timestamp);
-            for tx in &block.transactions {
-                executor
-                    .execute_transaction(tx, &mut ctx)
-                    .with_context(|| format!("replay tx in block {n}"))?;
-            }
-            store.record_state(block.hash(), executor.state().fork());
+            let next = ivory_chain::replay_block(&replayed, &block)
+                .with_context(|| format!("replay block {n}"))?;
+            replayed.reset_from(&next);
+            store.record_state(block.hash(), next);
         }
+        state.reset_from(&replayed);
     }
+
+    let pool = Arc::new(TransactionPool::new());
+    for (addr, acc) in state.to_snapshot().accounts {
+        pool.set_nonce(addr, acc.nonce);
+    }
+    let executor = Arc::new(Executor::new(state.clone()));
 
     let producer = BlockProducer::with_gas_limit(genesis.gas_limit);
 
@@ -186,10 +188,9 @@ pub async fn run_node(
                 } else {
                     Some(std::path::PathBuf::from(&cfg.contracts_dir))
                 };
-                move |hash| {
-                    let dirs = crate::contract::catalog_dirs(&data_contracts, extra.as_deref());
-                    crate::contract::load_catalog(&dirs).get(hash).cloned()
-                }
+                let dirs = crate::contract::catalog_dirs(&data_contracts, extra.as_deref());
+                let catalog = crate::contract::load_catalog(&dirs);
+                move |hash| catalog.get(hash).cloned()
             }),
     );
 
@@ -336,7 +337,11 @@ pub async fn run_node(
                             continue;
                         };
                         let trial_exec = Executor::new(parent_state);
-                        let ts = parent.header.timestamp.saturating_add(1);
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs();
+                        let ts = now.max(parent.header.timestamp.saturating_add(1));
                         let started = std::time::Instant::now();
                         match producer.produce_block(ProduceParams {
                             parent: &parent,
@@ -375,8 +380,6 @@ pub async fn run_node(
                                         {
                                             tracing::warn!(error = %e, "persist produced block");
                                         }
-                                        let _ = prod_persist
-                                            .persist_trie_nodes(&prod_exec.state().trie_nodes());
                                         prune_store(&prod_store, &prod_persist);
                                         let _ = prod_net.broadcast_block(block);
                                     }
@@ -426,6 +429,8 @@ fn genesis_block(genesis: &GenesisFile) -> Result<Block> {
         receipts: Vec::new(),
     })
 }
+
+const MAX_ORPHANS: usize = 256;
 
 fn prune_store(store: &BlockStore, persist: &ChainPersist) {
     if persist.is_archive() {
@@ -483,7 +488,6 @@ fn import_block(
             if let Err(e) = persist.persist_canonical(store, &block) {
                 tracing::warn!(error = %e, "persist imported block");
             }
-            let _ = persist.persist_trie_nodes(&executor.state().trie_nodes());
             prune_store(store, persist);
             let hash = block.hash();
             let mut pending = orphans.lock().unwrap();
@@ -511,8 +515,15 @@ fn import_block(
         }
         Err(ivory_chain::ChainError::UnknownParent)
         | Err(ivory_chain::ChainError::UnknownParentState) => {
+            if store.validate_orphan(&block).is_err() {
+                return;
+            }
             network.request_block(block.header.parent_hash).ok();
-            orphans.lock().unwrap().insert(block.hash(), block);
+            let mut pending = orphans.lock().unwrap();
+            if pending.len() >= MAX_ORPHANS && !pending.contains_key(&block.hash()) {
+                return;
+            }
+            pending.insert(block.hash(), block);
         }
         Err(_) => {}
     }

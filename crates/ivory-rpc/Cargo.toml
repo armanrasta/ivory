@@ -23,6 +23,7 @@ ivory-core = { workspace = true }
 ivory-chain = { workspace = true }
 ivory-txpool = { workspace = true }
 ivory-state = { workspace = true }
+ivory-ledger = { workspace = true }
 ivory-consensus = { workspace = true }
 ivory-executor = { workspace = true }
 

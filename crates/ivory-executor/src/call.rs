@@ -3,7 +3,11 @@
 use ivory_core::{Log, Transaction};
 use ivory_primitives::{Address, Bytes, U256};
 use ivory_state::StateDB;
+use std::sync::OnceLock;
+
 use ivory_vm::WasmVm;
+
+static VM: OnceLock<WasmVm> = OnceLock::new();
 
 use crate::error::ExecutionError;
 
@@ -109,8 +113,16 @@ pub fn execute_call(
             if code.is_empty() {
                 return Ok(CallResult::empty(true, 0));
             }
-            let out = WasmVm::new()
-                .execute(&code, state, to, gas_limit, input.data.as_slice())
+            let out = VM
+                .get_or_init(WasmVm::new)
+                .execute_with_caller(
+                    &code,
+                    state,
+                    to,
+                    input.from,
+                    gas_limit,
+                    input.data.as_slice(),
+                )
                 .map_err(|e| ExecutionError::Vm(e.to_string()))?;
             let gas_used = gas_limit.saturating_sub(out.gas_left);
             let output = out

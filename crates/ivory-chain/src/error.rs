@@ -3,6 +3,7 @@
 use ivory_consensus::ConsensusError;
 use ivory_core::BlockError;
 use ivory_executor::ExecutionError;
+use ivory_primitives::H256;
 use thiserror::Error;
 
 /// Errors from the in-memory chain index and block production.
@@ -37,6 +38,18 @@ pub enum ChainError {
     /// Header `state_root` does not match execution on the parent snapshot.
     #[error("invalid state root")]
     InvalidStateRoot,
+    /// A transaction signature does not match its `from` address.
+    #[error("invalid transaction signature: {0}")]
+    InvalidTransactionSignature(H256),
+    /// Re-executed receipts do not match the block body.
+    #[error("invalid receipts")]
+    InvalidReceipts,
+    /// Re-executed gas does not match the header `gas_used`.
+    #[error("invalid gas used")]
+    InvalidGasUsed,
+    /// A pruned block body cannot be replayed.
+    #[error("missing block body at height {0}")]
+    MissingBlockBody(u64),
     /// Parent block is indexed but has no recorded post-state snapshot.
     #[error("unknown parent state")]
     UnknownParentState,

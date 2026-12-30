@@ -2,8 +2,11 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use ivory_consensus::{PoAConfig, PoAConsensus, Validator};
 use ivory_core::BlockHeader;
+use ivory_crypto::address_from_public_key;
 use ivory_light::{header_from_rpc, verify_header_link, verify_rpc_hash};
+use ivory_primitives::{H256, PublicKey};
 use serde_json::{Value, json};
 
 #[derive(Parser)]
@@ -26,13 +29,34 @@ enum Commands {
         /// Last height, or `latest`.
         #[arg(long, default_value = "latest")]
         to: String,
+        /// Trusted validator Ed25519 public key (32-byte hex, repeatable).
+        #[arg(long = "validator", required = true)]
+        validators: Vec<String>,
     },
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Follow { rpc, from, to } => {
+        Commands::Follow {
+            rpc,
+            from,
+            to,
+            validators,
+        } => {
+            let consensus = PoAConsensus::new(PoAConfig {
+                validators: validators
+                    .iter()
+                    .map(|s| {
+                        let pk = PublicKey(H256::from_hex(s).context("validator public key hex")?);
+                        Ok(Validator {
+                            address: address_from_public_key(&pk),
+                            public_key: pk,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                required_signatures: 1,
+            })?;
             let rpc = rpc.trim_end_matches('/').to_string();
             let start = parse_height(&from)?;
             let end = if to.eq_ignore_ascii_case("latest") {
@@ -53,7 +77,8 @@ fn main() -> Result<()> {
                     bail!("genesis extra_data seal is empty");
                 }
                 if let Some(p) = &prev {
-                    verify_header_link(p, &header).with_context(|| format!("link at {n}"))?;
+                    verify_header_link(p, &header, &consensus)
+                        .with_context(|| format!("link at {n}"))?;
                 } else if header.number != start {
                     bail!("first header number {} != --from {start}", header.number);
                 }

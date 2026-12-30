@@ -7,7 +7,7 @@ pub mod error;
 pub mod producer;
 pub mod store;
 
-pub use apply::import_and_apply;
+pub use apply::{import_and_apply, replay_block};
 pub use error::ChainError;
 pub use producer::{BlockProducer, ProduceParams};
 pub use store::{BlockStore, InsertOutcome, TxLocation};

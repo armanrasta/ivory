@@ -1,14 +1,14 @@
 //! In-memory state database.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use ivory_core::Account;
-use ivory_primitives::{Address, Bytes, H256, U256};
+use ivory_primitives::{Address, Bytes, H256, U256, keccak256};
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::trie::{TrieProof, patricia_nodes, patricia_root, prove};
-use parking_lot::RwLock;
 
 /// Serializable account / storage / code maps (persist + archive reload).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -21,16 +21,35 @@ pub struct StateSnapshot {
     pub code: Vec<(Address, Bytes)>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct StateInner {
+    accounts: HashMap<Address, Account>,
+    storage: HashMap<Address, HashMap<H256, U256>>,
+    code: HashMap<Address, Bytes>,
+}
+
+#[derive(Clone, Debug)]
+enum Undo {
+    Account(Address, Option<Account>),
+    Storage(Address, H256, Option<U256>),
+    Code(Address, Option<Bytes>),
+}
+
+#[derive(Default)]
+struct Journal {
+    active: bool,
+    entries: Vec<Undo>,
+}
+
 /// In-memory account and storage maps.
 ///
-/// [`Clone`] shares the same underlying maps (cheap `Arc` handle) so the
+/// [`Clone`] shares the same underlying state (cheap `Arc` handle) so the
 /// executor and RPC can observe one live state. Use [`StateDB::fork`] for an
 /// isolated snapshot.
 #[derive(Clone)]
 pub struct StateDB {
-    accounts: Arc<RwLock<HashMap<Address, Account>>>,
-    storage: Arc<RwLock<HashMap<(Address, H256), U256>>>,
-    code: Arc<RwLock<HashMap<Address, Bytes>>>,
+    inner: Arc<RwLock<StateInner>>,
+    journal: Arc<Mutex<Journal>>,
 }
 
 impl Default for StateDB {
@@ -44,9 +63,8 @@ impl StateDB {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            accounts: Arc::new(RwLock::new(HashMap::new())),
-            storage: Arc::new(RwLock::new(HashMap::new())),
-            code: Arc::new(RwLock::new(HashMap::new())),
+            inner: Arc::new(RwLock::new(StateInner::default())),
+            journal: Arc::new(Mutex::new(Journal::default())),
         }
     }
 
@@ -54,9 +72,8 @@ impl StateDB {
     #[must_use]
     pub fn fork(&self) -> Self {
         Self {
-            accounts: Arc::new(RwLock::new(self.accounts.read().clone())),
-            storage: Arc::new(RwLock::new(self.storage.read().clone())),
-            code: Arc::new(RwLock::new(self.code.read().clone())),
+            inner: Arc::new(RwLock::new(self.inner.read().clone())),
+            journal: Arc::new(Mutex::new(Journal::default())),
         }
     }
 
@@ -64,70 +81,172 @@ impl StateDB {
     ///
     /// RPC and the executor that share `self` see the new contents.
     pub fn reset_from(&self, snapshot: &Self) {
-        *self.accounts.write() = snapshot.accounts.read().clone();
-        *self.storage.write() = snapshot.storage.read().clone();
-        *self.code.write() = snapshot.code.read().clone();
+        let copy = snapshot.inner.read().clone();
+        *self.inner.write() = copy;
+    }
+
+    /// Start recording undo entries for one transaction.
+    pub fn begin_transaction(&self) {
+        let mut journal = self.journal.lock();
+        journal.entries.clear();
+        journal.active = true;
+    }
+
+    /// Keep mutations made since [`Self::begin_transaction`].
+    pub fn commit_transaction(&self) {
+        let mut journal = self.journal.lock();
+        journal.entries.clear();
+        journal.active = false;
+    }
+
+    /// Undo mutations made since [`Self::begin_transaction`].
+    pub fn rollback_transaction(&self) {
+        let entries = {
+            let mut journal = self.journal.lock();
+            journal.active = false;
+            std::mem::take(&mut journal.entries)
+        };
+        if entries.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.write();
+        for entry in entries.into_iter().rev() {
+            match entry {
+                Undo::Account(addr, old) => match old {
+                    Some(account) => {
+                        inner.accounts.insert(addr, account);
+                    }
+                    None => {
+                        inner.accounts.remove(&addr);
+                    }
+                },
+                Undo::Storage(addr, slot, old) => {
+                    if let Some(value) = old {
+                        inner.storage.entry(addr).or_default().insert(slot, value);
+                    } else if let Some(slots) = inner.storage.get_mut(&addr) {
+                        slots.remove(&slot);
+                        if slots.is_empty() {
+                            inner.storage.remove(&addr);
+                        }
+                    }
+                }
+                Undo::Code(addr, old) => match old {
+                    Some(code) => {
+                        inner.code.insert(addr, code);
+                    }
+                    None => {
+                        inner.code.remove(&addr);
+                    }
+                },
+            }
+        }
+    }
+
+    fn record(&self, undo: Undo) {
+        let mut journal = self.journal.lock();
+        if journal.active {
+            journal.entries.push(undo);
+        }
     }
 
     /// Look up an account.
     #[must_use]
     pub fn get_account(&self, addr: &Address) -> Option<Account> {
-        self.accounts.read().get(addr).cloned()
+        self.inner.read().accounts.get(addr).cloned()
     }
 
     /// Insert or replace an account (storage root is refreshed from slots).
     pub fn set_account(&self, addr: Address, mut account: Account) {
-        account.storage_root = self.compute_storage_root(addr);
-        self.accounts.write().insert(addr, account);
+        let mut inner = self.inner.write();
+        let old = inner.accounts.get(&addr).cloned();
+        account.storage_root = storage_root(inner.storage.get(&addr));
+        inner.accounts.insert(addr, account);
+        drop(inner);
+        self.record(Undo::Account(addr, old));
     }
 
     /// Read a storage slot. Missing slots are [`U256::ZERO`].
     #[must_use]
     pub fn get_storage(&self, addr: &Address, slot: &H256) -> U256 {
-        self.storage
+        self.inner
             .read()
-            .get(&(*addr, *slot))
+            .storage
+            .get(addr)
+            .and_then(|slots| slots.get(slot))
             .copied()
             .unwrap_or(U256::ZERO)
     }
 
     /// Write a storage slot. Zero deletes the slot and refreshes `storage_root`.
     pub fn set_storage(&self, addr: Address, slot: H256, value: U256) {
-        {
-            let mut storage = self.storage.write();
-            if value.is_zero() {
-                storage.remove(&(addr, slot));
-            } else {
-                storage.insert((addr, slot), value);
+        let mut inner = self.inner.write();
+        let old_account = inner.accounts.get(&addr).cloned();
+        let old_value = inner
+            .storage
+            .get(&addr)
+            .and_then(|slots| slots.get(&slot))
+            .copied();
+        if value.is_zero() {
+            if let Some(slots) = inner.storage.get_mut(&addr) {
+                slots.remove(&slot);
+                if slots.is_empty() {
+                    inner.storage.remove(&addr);
+                }
             }
+        } else {
+            inner.storage.entry(addr).or_default().insert(slot, value);
         }
-        self.refresh_storage_root(addr);
+        let root = storage_root(inner.storage.get(&addr));
+        if let Some(acc) = inner.accounts.get_mut(&addr) {
+            acc.storage_root = root;
+        } else if root != H256::ZERO {
+            let mut acc = Account::new();
+            acc.storage_root = root;
+            inner.accounts.insert(addr, acc);
+        }
+        drop(inner);
+        self.record(Undo::Account(addr, old_account));
+        self.record(Undo::Storage(addr, slot, old_value));
     }
 
     /// Contract bytecode for `addr` (empty if none).
     #[must_use]
     pub fn get_code(&self, addr: &Address) -> Vec<u8> {
-        self.code
+        self.inner
             .read()
+            .code
             .get(addr)
             .map(|b| b.as_slice().to_vec())
             .unwrap_or_default()
     }
 
-    /// Store contract bytecode.
+    /// Store contract bytecode and update the account code hash.
     pub fn set_code(&self, addr: Address, code: Bytes) {
-        self.code.write().insert(addr, code);
+        let hash = keccak256(code.as_slice());
+        let mut inner = self.inner.write();
+        let old_account = inner.accounts.get(&addr).cloned();
+        let old_code = inner.code.get(&addr).cloned();
+        inner.code.insert(addr, code);
+        if let Some(acc) = inner.accounts.get_mut(&addr) {
+            acc.code_hash = hash;
+        } else {
+            let mut acc = Account::new();
+            acc.code_hash = hash;
+            inner.accounts.insert(addr, acc);
+        }
+        drop(inner);
+        self.record(Undo::Account(addr, old_account));
+        self.record(Undo::Code(addr, old_code));
     }
 
-    /// Account-trie root after storage roots are current.
+    /// Account-trie root.
     ///
     /// Empty state is [`crate::empty_root`], not a hardcoded `0x0` placeholder.
     #[must_use]
     pub fn root_hash(&self) -> H256 {
-        self.sync_all_storage_roots();
-        let accounts = self.accounts.read();
+        let inner = self.inner.read();
         let mut pairs = Vec::new();
-        for (addr, acc) in accounts.iter() {
+        for (addr, acc) in inner.accounts.iter() {
             if acc.is_empty() {
                 continue;
             }
@@ -140,17 +259,7 @@ impl StateDB {
     /// Encoded Patricia nodes for the current account trie (for persist).
     #[must_use]
     pub fn trie_nodes(&self) -> Vec<(H256, Vec<u8>)> {
-        self.sync_all_storage_roots();
-        let accounts = self.accounts.read();
-        let mut pairs = Vec::new();
-        for (addr, acc) in accounts.iter() {
-            if acc.is_empty() {
-                continue;
-            }
-            let value = bincode::serialize(acc).expect("account bincode");
-            pairs.push((addr.as_bytes().to_vec(), value));
-        }
-        patricia_nodes(&pairs).1
+        patricia_nodes(&self.account_pairs()).1
     }
 
     /// Patricia proof for `addr` in the account trie.
@@ -168,47 +277,53 @@ impl StateDB {
     /// Copy maps into a persistable snapshot.
     #[must_use]
     pub fn to_snapshot(&self) -> StateSnapshot {
+        let inner = self.inner.read();
+        let accounts = inner
+            .accounts
+            .iter()
+            .map(|(a, acc)| (*a, acc.clone()))
+            .collect();
+        let mut storage = Vec::new();
+        for (addr, slots) in &inner.storage {
+            for (slot, value) in slots {
+                if !value.is_zero() {
+                    storage.push((*addr, *slot, *value));
+                }
+            }
+        }
+        let code = inner.code.iter().map(|(a, c)| (*a, c.clone())).collect();
         StateSnapshot {
-            accounts: self
-                .accounts
-                .read()
-                .iter()
-                .map(|(a, acc)| (*a, acc.clone()))
-                .collect(),
-            storage: self
-                .storage
-                .read()
-                .iter()
-                .map(|((a, s), v)| (*a, *s, *v))
-                .collect(),
-            code: self
-                .code
-                .read()
-                .iter()
-                .map(|(a, c)| (*a, c.clone()))
-                .collect(),
+            accounts,
+            storage,
+            code,
         }
     }
 
     /// Rebuild isolated state from [`StateSnapshot`].
     #[must_use]
     pub fn from_snapshot(snap: StateSnapshot) -> Self {
-        let db = Self::new();
-        *db.accounts.write() = snap.accounts.into_iter().collect();
-        *db.storage.write() = snap
-            .storage
-            .into_iter()
-            .map(|(a, s, v)| ((a, s), v))
-            .collect();
-        *db.code.write() = snap.code.into_iter().collect();
-        db
+        let mut inner = StateInner::default();
+        for (addr, account) in snap.accounts {
+            inner.accounts.insert(addr, account);
+        }
+        for (addr, slot, value) in snap.storage {
+            if !value.is_zero() {
+                inner.storage.entry(addr).or_default().insert(slot, value);
+            }
+        }
+        for (addr, code) in snap.code {
+            inner.code.insert(addr, code);
+        }
+        Self {
+            inner: Arc::new(RwLock::new(inner)),
+            journal: Arc::new(Mutex::new(Journal::default())),
+        }
     }
 
     fn account_pairs(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
-        self.sync_all_storage_roots();
-        let accounts = self.accounts.read();
+        let inner = self.inner.read();
         let mut pairs = Vec::new();
-        for (addr, acc) in accounts.iter() {
+        for (addr, acc) in inner.accounts.iter() {
             if acc.is_empty() {
                 continue;
             }
@@ -219,52 +334,31 @@ impl StateDB {
     }
 
     fn storage_pairs(&self, addr: Address) -> Vec<(Vec<u8>, Vec<u8>)> {
-        let storage = self.storage.read();
-        let mut pairs = Vec::new();
-        for ((a, slot), val) in storage.iter() {
-            if *a == addr && !val.is_zero() {
-                pairs.push((slot.to_bytes().to_vec(), val.to_be_bytes().to_vec()));
-            }
-        }
-        pairs
+        let inner = self.inner.read();
+        let Some(slots) = inner.storage.get(&addr) else {
+            return Vec::new();
+        };
+        slots
+            .iter()
+            .filter(|(_, val)| !val.is_zero())
+            .map(|(slot, val)| (slot.to_bytes().to_vec(), val.to_be_bytes().to_vec()))
+            .collect()
     }
 }
 
-impl StateDB {
-    fn compute_storage_root(&self, addr: Address) -> H256 {
-        let storage = self.storage.read();
-        let mut pairs = Vec::new();
-        for ((a, slot), val) in storage.iter() {
-            if *a == addr && !val.is_zero() {
-                pairs.push((slot.to_bytes().to_vec(), val.to_be_bytes().to_vec()));
-            }
-        }
-        if pairs.is_empty() {
-            return H256::ZERO;
-        }
-        patricia_root(&pairs)
+fn storage_root(slots: Option<&HashMap<H256, U256>>) -> H256 {
+    let Some(slots) = slots else {
+        return H256::ZERO;
+    };
+    let pairs: Vec<(Vec<u8>, Vec<u8>)> = slots
+        .iter()
+        .filter(|(_, val)| !val.is_zero())
+        .map(|(slot, val)| (slot.to_bytes().to_vec(), val.to_be_bytes().to_vec()))
+        .collect();
+    if pairs.is_empty() {
+        return H256::ZERO;
     }
-
-    fn refresh_storage_root(&self, addr: Address) {
-        let root = self.compute_storage_root(addr);
-        let mut accounts = self.accounts.write();
-        if let Some(acc) = accounts.get_mut(&addr) {
-            acc.storage_root = root;
-        } else if root != H256::ZERO {
-            let mut acc = Account::new();
-            acc.storage_root = root;
-            accounts.insert(addr, acc);
-        }
-    }
-
-    fn sync_all_storage_roots(&self) {
-        let mut addrs = HashSet::new();
-        addrs.extend(self.accounts.read().keys().copied());
-        addrs.extend(self.storage.read().keys().map(|(a, _)| *a));
-        for addr in addrs {
-            self.refresh_storage_root(addr);
-        }
-    }
+    patricia_root(&pairs)
 }
 
 #[cfg(test)]
@@ -461,5 +555,52 @@ mod tests {
         assert_eq!(restored.get_account(&addr(1)).unwrap().nonce, 4);
         assert_eq!(restored.get_storage(&addr(1), &slot(1)), U256::from(3u64));
         assert_eq!(restored.get_code(&addr(1)), vec![1, 2]);
+    }
+
+    #[test]
+    fn rollback_restores_account_storage_and_code() {
+        let db = StateDB::new();
+        let mut acc = Account::new();
+        acc.nonce = 1;
+        acc.balance = U256::from(100u64);
+        db.set_account(addr(1), acc.clone());
+        db.set_storage(addr(1), slot(1), U256::from(7u64));
+        db.set_code(addr(1), Bytes::from_vec(vec![1]));
+        let root = db.root_hash();
+
+        db.begin_transaction();
+        acc.nonce = 2;
+        acc.balance = U256::from(50u64);
+        db.set_account(addr(1), acc);
+        db.set_storage(addr(1), slot(1), U256::from(9u64));
+        db.set_storage(addr(1), slot(2), U256::from(10u64));
+        db.set_code(addr(1), Bytes::from_vec(vec![2, 3]));
+        db.rollback_transaction();
+
+        assert_eq!(db.get_account(&addr(1)).unwrap().nonce, 1);
+        assert_eq!(
+            db.get_account(&addr(1)).unwrap().balance,
+            U256::from(100u64)
+        );
+        assert_eq!(db.get_storage(&addr(1), &slot(1)), U256::from(7u64));
+        assert_eq!(db.get_storage(&addr(1), &slot(2)), U256::ZERO);
+        assert_eq!(db.get_code(&addr(1)), vec![1]);
+        assert_eq!(db.root_hash(), root);
+    }
+
+    #[test]
+    fn commit_keeps_changes_and_set_code_updates_hash() {
+        let db = StateDB::new();
+        db.begin_transaction();
+        db.set_storage(addr(1), slot(1), U256::from(7u64));
+        db.set_code(addr(1), Bytes::from_vec(vec![1, 2]));
+        db.commit_transaction();
+        assert_eq!(db.get_account(&addr(1)).unwrap().nonce, 0);
+        assert_ne!(db.get_account(&addr(1)).unwrap().code_hash, H256::ZERO);
+        assert_eq!(
+            db.get_account(&addr(1)).unwrap().code_hash,
+            keccak256(&[1, 2])
+        );
+        assert_eq!(db.get_storage(&addr(1), &slot(1)), U256::from(7u64));
     }
 }

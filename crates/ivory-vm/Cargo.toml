@@ -8,6 +8,7 @@ edition.workspace = true
 ivory-primitives = { workspace = true }
 ivory-core = { workspace = true }
 ivory-state = { workspace = true }
+ivory-ledger = { workspace = true }
 thiserror = { workspace = true }
 wasmi = { workspace = true }
 

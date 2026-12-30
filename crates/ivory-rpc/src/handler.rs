@@ -43,10 +43,11 @@ impl RpcHandler {
             && !allow.iter().any(|m| m == method)
         {
             let err = RpcError::MethodNotFound(method.to_string());
-            self.ctx.metrics.rpc_request(method);
-            self.ctx.metrics.rpc_error(method, -32601);
+            self.ctx.metrics.rpc_request("unauthorized");
+            self.ctx.metrics.rpc_error("unauthorized", -32601);
             return Err(err);
         }
+        let metric_method = metric_method(method);
         let result = match method {
             "eth_chainId" => self.chain_id(),
             "eth_blockNumber" => self.block_number(),
@@ -67,12 +68,17 @@ impl RpcHandler {
             "ivory_nodeInfo" => self.node_info(),
             "ivory_listContracts" => self.list_contracts(),
             "ivory_getHeaderByNumber" => self.get_header_by_number(params),
+            "ivory_ledgerGet" => self.ledger_get(params),
+            "ivory_ledgerList" => self.ledger_list(params),
+            "ivory_ledgerBalance" => self.ledger_balance(params),
+            "ivory_ledgerSupply" => self.ledger_supply(params),
+            "ivory_ledgerAssets" => self.ledger_assets(params),
             other => Err(RpcError::MethodNotFound(other.to_string())),
         };
-        self.ctx.metrics.rpc_request(method);
+        self.ctx.metrics.rpc_request(metric_method);
         if let Err(err) = &result {
             let code = JsonRpcError::from(err.clone()).code;
-            self.ctx.metrics.rpc_error(method, code);
+            self.ctx.metrics.rpc_error(metric_method, code);
         }
         result
     }
@@ -262,7 +268,7 @@ impl RpcHandler {
 
     fn simulate(&self, params: Value) -> Result<ivory_executor::SimulateOutcome, RpcError> {
         let (req, tag) = parse_call_args(&params)?;
-        let state = self.state_for_tag(tag)?;
+        let state = self.state_for_tag(tag)?.fork();
         Executor::new(state)
             .simulate(req)
             .map_err(|e| RpcError::Server(e.to_string()))
@@ -273,12 +279,12 @@ impl RpcHandler {
             BlockNumberOrTag::Tag(BlockTag::Latest)
             | BlockNumberOrTag::Tag(BlockTag::Pending)
             | BlockNumberOrTag::Tag(BlockTag::Safe)
-            | BlockNumberOrTag::Tag(BlockTag::Finalized) => Ok(self.ctx.state.fork()),
+            | BlockNumberOrTag::Tag(BlockTag::Finalized) => Ok(self.ctx.state.clone()),
             other => {
                 let block = self.block_by_tag(other).ok_or(RpcError::BlockNotFound)?;
                 self.ctx
                     .store
-                    .state_at(&block.hash())
+                    .state_view_at(&block.hash())
                     .ok_or(RpcError::BlockNotFound)
             }
         }
@@ -306,37 +312,25 @@ impl RpcHandler {
     }
 
     fn list_contracts(&self) -> Result<Value, RpcError> {
-        let Some(head) = self.ctx.store.head_block() else {
-            return Ok(json!([]));
-        };
         let mut out = Vec::new();
-        for n in 1..=head.header.number {
-            let Some(block) = self.ctx.store.get_block_by_number(n) else {
-                continue;
-            };
-            for (tx, receipt) in block.transactions.iter().zip(block.receipts.iter()) {
-                if !tx.is_create() || !receipt.status {
-                    continue;
-                }
-                let addr = Address::create(&tx.from, tx.nonce);
-                let code = self.ctx.state.get_code(&addr);
-                let meta = self
-                    .ctx
-                    .contract_lookup
-                    .as_ref()
-                    .and_then(|f| f(&keccak256(&code)));
-                out.push(json!({
-                    "address": addr.to_hex(),
-                    "codeSize": code.len(),
-                    "blockNumber": encode_qty(n),
-                    "transactionHash": tx.hash().to_hex(),
-                    "name": meta.as_ref().map(|m| m.name.clone()),
-                    "schema": meta.as_ref().map(|m| m.schema.clone()),
-                    "source": meta.as_ref().map(|m| m.source.clone()),
-                    "description": meta.as_ref().map(|m| m.description.clone()),
-                    "registered": meta.is_some(),
-                }));
-            }
+        for deployment in self.ctx.store.contract_deployments() {
+            let code = self.ctx.state.get_code(&deployment.address);
+            let meta = self
+                .ctx
+                .contract_lookup
+                .as_ref()
+                .and_then(|f| f(&keccak256(&code)));
+            out.push(json!({
+                "address": deployment.address.to_hex(),
+                "codeSize": code.len(),
+                "blockNumber": encode_qty(deployment.block_number),
+                "transactionHash": deployment.tx_hash.to_hex(),
+                "name": meta.as_ref().map(|m| m.name.clone()),
+                "schema": meta.as_ref().map(|m| m.schema.clone()),
+                "source": meta.as_ref().map(|m| m.source.clone()),
+                "description": meta.as_ref().map(|m| m.description.clone()),
+                "registered": meta.is_some(),
+            }));
         }
         Ok(Value::Array(out))
     }
@@ -345,6 +339,71 @@ impl RpcHandler {
         let tag = parse_block_id_at(&params, 0)?;
         let block = self.block_by_tag(tag).ok_or(RpcError::BlockNotFound)?;
         Ok(header_to_json(&block))
+    }
+
+    fn ledger_get(&self, params: Value) -> Result<Value, RpcError> {
+        let contract = parse_address_at(&params, 0)?;
+        let key = parse_h256_at(&params, 1)?;
+        let tag = optional_block_id(&params, 2)?;
+        let state = self.state_for_tag(tag)?;
+        Ok(ivory_ledger::entry_get(&state, contract, key)
+            .map(|value| Value::String(value.to_hex()))
+            .unwrap_or(Value::Null))
+    }
+
+    fn ledger_list(&self, params: Value) -> Result<Value, RpcError> {
+        let contract = parse_address_at(&params, 0)?;
+        let tag = optional_block_id(&params, 1)?;
+        let state = self.state_for_tag(tag)?;
+        Ok(Value::Array(
+            ivory_ledger::list_entries(&state, contract)
+                .into_iter()
+                .map(|entry| {
+                    json!({
+                        "key": entry.key.to_hex(),
+                        "value": entry.value.to_hex(),
+                    })
+                })
+                .collect(),
+        ))
+    }
+
+    fn ledger_balance(&self, params: Value) -> Result<Value, RpcError> {
+        let contract = parse_address_at(&params, 0)?;
+        let asset = parse_h256_at(&params, 1)?;
+        let holder = parse_address_at(&params, 2)?;
+        let tag = optional_block_id(&params, 3)?;
+        let state = self.state_for_tag(tag)?;
+        Ok(Value::String(
+            ivory_ledger::balance(&state, contract, asset, holder).to_hex(),
+        ))
+    }
+
+    fn ledger_supply(&self, params: Value) -> Result<Value, RpcError> {
+        let contract = parse_address_at(&params, 0)?;
+        let asset = parse_h256_at(&params, 1)?;
+        let tag = optional_block_id(&params, 2)?;
+        let state = self.state_for_tag(tag)?;
+        Ok(Value::String(
+            ivory_ledger::supply(&state, contract, asset).to_hex(),
+        ))
+    }
+
+    fn ledger_assets(&self, params: Value) -> Result<Value, RpcError> {
+        let contract = parse_address_at(&params, 0)?;
+        let tag = optional_block_id(&params, 1)?;
+        let state = self.state_for_tag(tag)?;
+        Ok(Value::Array(
+            ivory_ledger::list_assets(&state, contract)
+                .into_iter()
+                .map(|asset| {
+                    json!({
+                        "asset": asset.asset.to_hex(),
+                        "supply": asset.supply.to_hex(),
+                    })
+                })
+                .collect(),
+        ))
     }
 
     fn eth_get_logs(&self, params: Value) -> Result<Value, RpcError> {
@@ -362,26 +421,34 @@ impl RpcHandler {
             .number;
         let from = match filter.get("fromBlock").map(parse_block_id).transpose()? {
             Some(BlockNumberOrTag::Number(n)) => n,
-            Some(tag) => self.block_by_tag(tag).map(|b| b.header.number).unwrap_or(0),
+            Some(tag) => {
+                self.block_by_tag(tag)
+                    .ok_or(RpcError::BlockNotFound)?
+                    .header
+                    .number
+            }
             None => 0,
         };
         let to = match filter.get("toBlock").map(parse_block_id).transpose()? {
             Some(BlockNumberOrTag::Number(n)) => n,
-            Some(tag) => self
-                .block_by_tag(tag)
-                .map(|b| b.header.number)
-                .unwrap_or(head),
+            Some(tag) => {
+                self.block_by_tag(tag)
+                    .ok_or(RpcError::BlockNotFound)?
+                    .header
+                    .number
+            }
             None => head,
         };
         if to < from {
             return Err(RpcError::InvalidParams("toBlock < fromBlock".into()));
         }
-        if to.saturating_sub(from) > 1000 {
+        if to.saturating_sub(from) >= 1000 {
             return Err(RpcError::InvalidParams(
                 "log scan exceeds 1000 blocks".into(),
             ));
         }
         let addrs = parse_log_addresses(filter.get("address"))?;
+        let topics = parse_log_topics(filter.get("topics"))?;
         let mut out = Vec::new();
         for n in from..=to {
             let Some(block) = self.ctx.store.get_block_by_number(n) else {
@@ -391,6 +458,9 @@ impl RpcHandler {
             for (tx_idx, receipt) in block.receipts.iter().enumerate() {
                 for (log_idx, log) in receipt.logs.iter().enumerate() {
                     if !addrs.is_empty() && !addrs.contains(&log.address) {
+                        continue;
+                    }
+                    if !topics_match(&topics, &log.topics) {
                         continue;
                     }
                     out.push(json!({
@@ -469,6 +539,79 @@ fn parse_log_addresses(v: Option<&Value>) -> Result<Vec<Address>, RpcError> {
             Address::from_hex(s).map_err(|e| RpcError::InvalidParams(e.to_string()))
         })
         .collect()
+}
+
+fn parse_log_topics(v: Option<&Value>) -> Result<Vec<Vec<H256>>, RpcError> {
+    let Some(v) = v else {
+        return Ok(Vec::new());
+    };
+    if v.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = v
+        .as_array()
+        .ok_or_else(|| RpcError::InvalidParams("topics must be an array".into()))?;
+    arr.iter()
+        .map(|entry| {
+            if entry.is_null() {
+                return Ok(Vec::new());
+            }
+            if let Some(s) = entry.as_str() {
+                return H256::from_hex(s)
+                    .map(|h| vec![h])
+                    .map_err(|e| RpcError::InvalidParams(e.to_string()));
+            }
+            let list = entry.as_array().ok_or_else(|| {
+                RpcError::InvalidParams("topic must be hex, null, or array".into())
+            })?;
+            list.iter()
+                .map(|item| {
+                    let s = item
+                        .as_str()
+                        .ok_or_else(|| RpcError::InvalidParams("topic must be hex".into()))?;
+                    H256::from_hex(s).map_err(|e| RpcError::InvalidParams(e.to_string()))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn topics_match(groups: &[Vec<H256>], topics: &[H256]) -> bool {
+    groups
+        .iter()
+        .enumerate()
+        .all(|(i, group)| group.is_empty() || topics.get(i).is_some_and(|t| group.contains(t)))
+}
+
+fn metric_method(method: &str) -> &str {
+    match method {
+        "eth_chainId"
+        | "eth_blockNumber"
+        | "eth_getBalance"
+        | "eth_getCode"
+        | "eth_getStorageAt"
+        | "eth_getBlockByNumber"
+        | "eth_getBlockByHash"
+        | "eth_getTransactionByHash"
+        | "eth_getTransactionReceipt"
+        | "eth_getTransactionCount"
+        | "eth_sendRawTransaction"
+        | "eth_call"
+        | "eth_estimateGas"
+        | "eth_getLogs"
+        | "eth_getProof"
+        | "eth_subscribe"
+        | "eth_unsubscribe"
+        | "ivory_nodeInfo"
+        | "ivory_listContracts"
+        | "ivory_getHeaderByNumber"
+        | "ivory_ledgerGet"
+        | "ivory_ledgerList"
+        | "ivory_ledgerBalance"
+        | "ivory_ledgerSupply"
+        | "ivory_ledgerAssets" => method,
+        _ => "unknown",
+    }
 }
 
 fn block_to_json(block: &Block) -> Value {

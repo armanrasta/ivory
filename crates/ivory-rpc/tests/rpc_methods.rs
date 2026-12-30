@@ -1059,6 +1059,104 @@ fn eth_get_logs_filters_address_and_caps_range() {
 }
 
 #[test]
+fn eth_get_logs_filters_topics_and_errors_on_missing_tag() {
+    let (h, store, _, _) = handler_with_genesis();
+    let addr = keypair_from_byte(5).2;
+    let topic0 = H256::from_bytes([3u8; 32]);
+    let topic1 = H256::from_bytes([4u8; 32]);
+    let wrong = H256::from_bytes([5u8; 32]);
+    let tx = signed_transfer(
+        &keypair_from_byte(1).0,
+        keypair_from_byte(2).2,
+        0,
+        U256::from(1u64),
+        21_000,
+    );
+    let receipt = ivory_core::Receipt {
+        tx_hash: tx.hash(),
+        block_number: 1,
+        gas_used: 21_000,
+        status: true,
+        logs: vec![ivory_core::Log {
+            address: addr,
+            topics: vec![topic0, topic1],
+            data: Bytes::from_slice(&[7]),
+        }],
+    };
+    let parent = store.head_block().unwrap();
+    let mut header = BlockHeader {
+        number: 1,
+        parent_hash: parent.hash(),
+        timestamp: 2,
+        miner: miner(),
+        gas_limit: 30_000_000,
+        gas_used: 21_000,
+        state_root: H256::ZERO,
+        transactions_root: list_root(std::slice::from_ref(&tx)),
+        receipts_root: list_root(std::slice::from_ref(&receipt)),
+        difficulty: U256::ZERO,
+        extra_data: Bytes::new(),
+    };
+    poa()
+        .seal_header(&mut header, &miner(), &miner_sk())
+        .unwrap();
+    store
+        .insert_block(Block {
+            header,
+            transactions: vec![tx],
+            receipts: vec![receipt],
+        })
+        .unwrap();
+    let count = |topics: serde_json::Value| {
+        h.handle(
+            "eth_getLogs",
+            json!([{ "fromBlock": "0x1", "toBlock": "0x1", "topics": topics }]),
+        )
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .len()
+    };
+    assert_eq!(count(json!([topic0.to_hex()])), 1);
+    assert_eq!(count(json!([topic0.to_hex(), [topic1.to_hex()]])), 1);
+    assert_eq!(count(json!([[topic1.to_hex()]])), 0);
+    assert_eq!(count(json!([null, topic1.to_hex()])), 1);
+    assert_eq!(count(json!([wrong.to_hex()])), 0);
+    assert_eq!(
+        h.handle(
+            "eth_getLogs",
+            json!([{ "fromBlock": "0x2", "toBlock": "0x1" }]),
+        ),
+        Err(RpcError::InvalidParams("toBlock < fromBlock".into()))
+    );
+    // 1000 blocks inclusive (span 999) is allowed; span 1000 is rejected.
+    assert!(
+        h.handle(
+            "eth_getLogs",
+            json!([{ "fromBlock": "0x0", "toBlock": "0x3e7" }]),
+        )
+        .is_ok()
+    );
+    assert!(
+        h.handle(
+            "eth_getLogs",
+            json!([{ "fromBlock": "0x0", "toBlock": "0x3e8" }]),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn unknown_method_metrics_are_bounded() {
+    let (h, _, _, _) = handler_with_genesis();
+    let attack = "eth_arbitrary_attacker_method_name";
+    assert!(h.handle(attack, json!([])).is_err());
+    let text = h.context().metrics.encode();
+    assert!(!text.contains(attack), "{text}");
+    assert!(text.contains("method=\"unknown\""), "{text}");
+}
+
+#[test]
 fn ivory_get_header_by_number() {
     let (h, _, _, _) = handler_with_genesis();
     let hdr = h.handle("ivory_getHeaderByNumber", json!(["0x0"])).unwrap();
@@ -1217,4 +1315,81 @@ fn parse_error_code() {
 #[test]
 fn invalid_request_code() {
     assert_eq!(ivory_rpc::JsonRpcError::invalid_request().code, -32600);
+}
+
+#[test]
+fn ledger_queries_expose_entries_balances_supplies_and_assets() {
+    let (_, store, state, _) = handler_with_genesis();
+    let contract = keypair_from_byte(1).2;
+    let holder = keypair_from_byte(2).2;
+    let asset = H256::from_bytes([0x11; 32]);
+    let key = H256::from_bytes([0x22; 32]);
+    let value = U256::from(77u64);
+    let amount = U256::from(250u64);
+    ivory_ledger::entry_set(&state, contract, key, value).unwrap();
+    ivory_ledger::mint(&state, contract, asset, holder, amount).unwrap();
+
+    let pool = Arc::new(TransactionPool::new());
+    let h = RpcHandler::new(RpcContext::new(Arc::clone(&store), pool, state.clone(), 1));
+
+    assert_eq!(
+        h.handle("ivory_ledgerGet", json!([contract.to_hex(), key.to_hex()]))
+            .unwrap(),
+        json!(value.to_hex())
+    );
+    assert_eq!(
+        h.handle(
+            "ivory_ledgerGet",
+            json!([contract.to_hex(), H256::from_bytes([0x33; 32]).to_hex()])
+        )
+        .unwrap(),
+        serde_json::Value::Null
+    );
+    let entries = h
+        .handle("ivory_ledgerList", json!([contract.to_hex()]))
+        .unwrap();
+    assert_eq!(entries.as_array().unwrap().len(), 1);
+    assert_eq!(entries[0]["key"], key.to_hex());
+    assert_eq!(entries[0]["value"], value.to_hex());
+    assert_eq!(
+        h.handle(
+            "ivory_ledgerBalance",
+            json!([contract.to_hex(), asset.to_hex(), holder.to_hex()])
+        )
+        .unwrap(),
+        json!(amount.to_hex())
+    );
+    assert_eq!(
+        h.handle(
+            "ivory_ledgerSupply",
+            json!([contract.to_hex(), asset.to_hex()])
+        )
+        .unwrap(),
+        json!(amount.to_hex())
+    );
+    let assets = h
+        .handle("ivory_ledgerAssets", json!([contract.to_hex()]))
+        .unwrap();
+    assert_eq!(assets.as_array().unwrap().len(), 1);
+    assert_eq!(assets[0]["asset"], asset.to_hex());
+    assert_eq!(assets[0]["supply"], amount.to_hex());
+
+    assert!(matches!(
+        h.handle("ivory_ledgerGet", json!([])),
+        Err(RpcError::InvalidParams(_))
+    ));
+
+    let empty = empty_handler();
+    assert_eq!(
+        empty
+            .handle("ivory_ledgerList", json!([contract.to_hex()]))
+            .unwrap(),
+        json!([])
+    );
+    assert_eq!(
+        empty
+            .handle("ivory_ledgerAssets", json!([contract.to_hex()]))
+            .unwrap(),
+        json!([])
+    );
 }

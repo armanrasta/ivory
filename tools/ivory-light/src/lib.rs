@@ -1,5 +1,6 @@
 //! Header-chain checks for a light Ivory client.
 
+use ivory_consensus::{ConsensusEngine, PoAConsensus};
 use ivory_core::BlockHeader;
 use ivory_primitives::{Address, Bytes, H256, U256};
 use serde_json::Value;
@@ -23,14 +24,21 @@ pub enum LightError {
     /// Recomputed header hash does not match the RPC `hash` field.
     #[error("rpc header hash mismatch")]
     HashMismatch,
+    /// PoA seal or miner check failed.
+    #[error("invalid PoA seal: {0}")]
+    InvalidSeal(String),
 }
 
-/// `next` must sit directly on `prev` (hash link, height, non-empty seal).
+/// `next` must sit directly on `prev` (hash link, height, valid PoA seals).
 ///
 /// # Errors
 ///
-/// [`LightError`] when the link, height, or seal check fails.
-pub fn verify_header_link(prev: &BlockHeader, next: &BlockHeader) -> Result<(), LightError> {
+/// [`LightError`] when the link, height, or PoA seal check fails.
+pub fn verify_header_link(
+    prev: &BlockHeader,
+    next: &BlockHeader,
+    consensus: &PoAConsensus,
+) -> Result<(), LightError> {
     if next.parent_hash != prev.hash() {
         return Err(LightError::ParentMismatch);
     }
@@ -40,7 +48,9 @@ pub fn verify_header_link(prev: &BlockHeader, next: &BlockHeader) -> Result<(), 
     if next.extra_data.is_empty() {
         return Err(LightError::MissingSeal);
     }
-    Ok(())
+    consensus
+        .validate_header(next, Some(prev))
+        .map_err(|e| LightError::InvalidSeal(e.to_string()))
 }
 
 /// Decode `ivory_getHeaderByNumber` JSON into a header.
@@ -143,6 +153,10 @@ mod tests {
 
     use super::*;
 
+    fn poa() -> PoAConsensus {
+        PoAConsensus::from_secret(&ivory_crypto::keypair_from_byte(1).0).unwrap()
+    }
+
     fn header(number: u64, parent: H256, extra: &[u8]) -> BlockHeader {
         let (tx_root, rx_root) = empty_list_roots();
         BlockHeader {
@@ -160,31 +174,48 @@ mod tests {
         }
     }
 
+    fn sealed(number: u64, parent: H256) -> BlockHeader {
+        let poa = poa();
+        let (sk, _, miner) = ivory_crypto::keypair_from_byte(1);
+        let mut h = header(number, parent, &[]);
+        h.miner = miner;
+        poa.seal_header(&mut h, &miner, &sk).unwrap();
+        h
+    }
+
     #[test]
     fn verify_header_link_accepts_child() {
-        let parent = header(0, H256::ZERO, &[1]);
-        let child = header(1, parent.hash(), &[2]);
-        verify_header_link(&parent, &child).unwrap();
+        let parent = sealed(0, H256::ZERO);
+        let child = sealed(1, parent.hash());
+        verify_header_link(&parent, &child, &poa()).unwrap();
     }
 
     #[test]
     fn verify_header_link_rejects_bad_parent_number_and_seal() {
-        let parent = header(0, H256::ZERO, &[1]);
-        let mut bad = header(1, H256::from_bytes([9u8; 32]), &[2]);
+        let parent = sealed(0, H256::ZERO);
+        let poa = poa();
+        let mut bad = sealed(1, H256::from_bytes([9u8; 32]));
         assert_eq!(
-            verify_header_link(&parent, &bad),
+            verify_header_link(&parent, &bad, &poa),
             Err(LightError::ParentMismatch)
         );
-        bad = header(3, parent.hash(), &[2]);
+        bad = sealed(3, parent.hash());
         assert_eq!(
-            verify_header_link(&parent, &bad),
+            verify_header_link(&parent, &bad, &poa),
             Err(LightError::NumberMismatch)
         );
         bad = header(1, parent.hash(), &[]);
+        bad.miner = sealed(1, parent.hash()).miner;
         assert_eq!(
-            verify_header_link(&parent, &bad),
+            verify_header_link(&parent, &bad, &poa),
             Err(LightError::MissingSeal)
         );
+        let mut forged = sealed(1, parent.hash());
+        forged.extra_data = Bytes::from_slice(&[0xaa; 64]);
+        assert!(matches!(
+            verify_header_link(&parent, &forged, &poa),
+            Err(LightError::InvalidSeal(_))
+        ));
     }
 
     #[test]

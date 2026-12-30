@@ -175,13 +175,22 @@ impl GenesisFile {
     ///
     /// Invalid address or balance.
     pub fn alloc_state_root(&self) -> Result<ivory_primitives::H256> {
+        Ok(self.state()?.root_hash())
+    }
+
+    /// Build genesis state from the initial balances.
+    ///
+    /// # Errors
+    ///
+    /// Invalid alloc address or balance.
+    pub fn state(&self) -> Result<StateDB> {
         let state = StateDB::new();
         for (addr, bal) in self.parsed_alloc()? {
             let mut acc = Account::new();
             acc.balance = bal;
             state.set_account(addr, acc);
         }
-        Ok(state.root_hash())
+        Ok(state)
     }
 
     /// Parsed alloc map.
