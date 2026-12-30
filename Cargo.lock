@@ -2083,6 +2083,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ivory-contract-sdk"
+version = "0.1.0"
+
+[[package]]
 name = "ivory-core"
 version = "0.1.0"
 dependencies = [

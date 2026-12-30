@@ -18,7 +18,9 @@ pub struct VmOutput {
     pub success: bool,
     /// `i32` return of `call` if present.
     pub return_value: Option<i32>,
-    /// Logs from `env.emit_log`.
+    /// Bytes returned through `env.return_data`.
+    pub return_data: Option<Vec<u8>>,
+    /// Logs from `env.emit_log` and `env.emit_log_words`.
     pub logs: Vec<Log>,
     /// Remaining fuel (equals `gas_limit` minus consumed).
     pub gas_left: u64,
@@ -30,6 +32,7 @@ struct Host {
     caller: Address,
     logs: Vec<Log>,
     calldata: Vec<u8>,
+    return_data: Vec<u8>,
 }
 
 fn read_word(caller: &Caller<'_, Host>, ptr: i32) -> Option<[u8; 32]> {
@@ -59,6 +62,20 @@ fn write_word(caller: &mut Caller<'_, Host>, ptr: i32, word: &[u8; 32]) -> bool 
     };
     dst.copy_from_slice(word);
     true
+}
+
+fn read_bytes(caller: &Caller<'_, Host>, ptr: i32, len: i32, max: usize) -> Option<Vec<u8>> {
+    let len = usize::try_from(len).ok()?;
+    if len > max {
+        return None;
+    }
+    let offset = usize::try_from(ptr).ok()?;
+    let Some(Extern::Memory(memory)) = caller.get_export("memory") else {
+        return None;
+    };
+    let end = offset.checked_add(len)?;
+    let slice = memory.data(caller).get(offset..end)?;
+    Some(slice.to_vec())
 }
 
 fn decode_address(word: &[u8; 32]) -> Option<Address> {
@@ -179,6 +196,7 @@ impl WasmVm {
                 caller,
                 logs: Vec::new(),
                 calldata: input.to_vec(),
+                return_data: Vec::new(),
             },
         );
         store
@@ -479,6 +497,62 @@ impl WasmVm {
             )
             .map_err(|e| VmError::Instantiate(e.to_string()))?;
 
+        linker
+            .func_wrap(
+                "env",
+                "return_data",
+                |mut caller: Caller<'_, Host>, ptr: i32, len: i32| -> i32 {
+                    let Some(bytes) = read_bytes(&caller, ptr, len, 1_048_576) else {
+                        return 2;
+                    };
+                    caller.data_mut().return_data = bytes;
+                    0
+                },
+            )
+            .map_err(|e| VmError::Instantiate(e.to_string()))?;
+
+        linker
+            .func_wrap(
+                "env",
+                "emit_log_words",
+                |mut caller: Caller<'_, Host>,
+                 topics_ptr: i32,
+                 topics_count: i32,
+                 data_ptr: i32,
+                 data_len: i32|
+                 -> i32 {
+                    let Ok(count) = usize::try_from(topics_count) else {
+                        return 2;
+                    };
+                    if count > 16 || topics_ptr < 0 {
+                        return 2;
+                    }
+                    let Some(data) = read_bytes(&caller, data_ptr, data_len, 65_536) else {
+                        return 2;
+                    };
+                    let Some(topics_bytes) =
+                        read_bytes(&caller, topics_ptr, topics_count.saturating_mul(32), 512)
+                    else {
+                        return 2;
+                    };
+                    let mut topics = Vec::with_capacity(count);
+                    for chunk in topics_bytes.chunks_exact(32) {
+                        let mut word = [0u8; 32];
+                        word.copy_from_slice(chunk);
+                        topics.push(H256::from_bytes(word));
+                    }
+                    let host = caller.data_mut();
+                    let address = host.address;
+                    host.logs.push(Log {
+                        address,
+                        topics,
+                        data: Bytes::from_vec(data),
+                    });
+                    0
+                },
+            )
+            .map_err(|e| VmError::Instantiate(e.to_string()))?;
+
         let instance = linker
             .instantiate(&mut store, &module)
             .map_err(|e| VmError::Instantiate(e.to_string()))?
@@ -490,6 +564,7 @@ impl WasmVm {
             return Ok(VmOutput {
                 success: true,
                 return_value: None,
+                return_data: None,
                 logs: store.into_data().logs,
                 gas_left,
             });
@@ -508,10 +583,17 @@ impl WasmVm {
         match call_result {
             Ok(return_value) => {
                 let gas_left = remaining_fuel(&store, gas_limit);
+                let data = store.into_data();
+                let return_data = if data.return_data.is_empty() {
+                    None
+                } else {
+                    Some(data.return_data)
+                };
                 Ok(VmOutput {
                     success: true,
                     return_value,
-                    logs: store.into_data().logs,
+                    return_data,
+                    logs: data.logs,
                     gas_left,
                 })
             }

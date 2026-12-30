@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use ivory_dev::{
-    ChainTarget, find_project, load_dev_config, new_project, resolve_key_path, resolve_rpc,
+    ChainTarget, build_contract, find_project, load_dev_config, new_project, resolve_key_path,
+    resolve_rpc,
 };
 use ivory_node::{deploy_contract, load_secret_key};
 use serde_json::{Value, json};
@@ -23,6 +24,14 @@ enum Commands {
     New {
         /// Directory to create.
         dir: PathBuf,
+    },
+    /// Compile a Rust contract Cargo project to WASM (`wasm32-unknown-unknown`).
+    Build {
+        /// Cargo project directory, Cargo.toml, or contract manifest.
+        path: PathBuf,
+        /// Output `.wasm` file or directory (defaults next to Cargo.toml).
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Compile a YAML/WAT/WASM file and CREATE it on a server.
     Deploy {
@@ -78,6 +87,11 @@ fn main() -> Result<()> {
             println!("Created {}", dir.display());
             println!("  ivory.toml");
             println!("  contracts/tracker.yaml");
+            println!("  contracts/counter/ (Rust contract)");
+        }
+        Commands::Build { path, out } => {
+            let wasm = build_contract(&path, out.as_deref())?;
+            println!("{}", wasm.display());
         }
         Commands::Deploy {
             path,
@@ -94,7 +108,11 @@ fn main() -> Result<()> {
             let key_path = resolve_key_path(key.as_deref(), data_dir.as_deref(), &project, &cfg)?;
             let sk = load_secret_key(&key_path)
                 .with_context(|| format!("load key {}", key_path.display()))?;
-            let manifest = path.unwrap_or_else(|| project.join("contracts/tracker.yaml"));
+            let mut manifest = path.unwrap_or_else(|| project.join("contracts/tracker.yaml"));
+            if manifest.is_dir() {
+                build_contract(&manifest, None)?;
+                manifest = manifest.join("contract.yaml");
+            }
             if !manifest.exists() {
                 bail!("no contract file at {}", manifest.display());
             }

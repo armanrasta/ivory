@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 
 const TRACKER_YAML: &str = include_str!("../../../contracts/tracker.yaml");
 const TRACKER_WAT: &str = include_str!("../../../contracts/tracker.wat");
+const RUST_COUNTER_CARGO: &str = include_str!("../../../contracts/rust/counter/Cargo.toml");
+const RUST_COUNTER_LIB: &str = include_str!("../../../contracts/rust/counter/src/lib.rs");
+const RUST_COUNTER_YAML: &str = include_str!("../../../contracts/rust/counter/contract.yaml");
 
 /// Project file (`ivory.toml`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -63,13 +66,92 @@ pub fn new_project(dir: &Path) -> Result<()> {
     std::fs::write(dir.join("ivory.toml"), toml::to_string_pretty(&cfg)?)?;
     std::fs::write(dir.join("contracts/tracker.yaml"), TRACKER_YAML)?;
     std::fs::write(dir.join("contracts/tracker.wat"), TRACKER_WAT)?;
+    let counter = dir.join("contracts/counter");
+    std::fs::create_dir_all(counter.join("src"))?;
+    let sdk = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/ivory-contract-sdk")
+        .canonicalize()?;
+    let cargo = RUST_COUNTER_CARGO.replace(
+        "ivory-contract-sdk = { path = \"../../../crates/ivory-contract-sdk\" }",
+        &format!("ivory-contract-sdk = {{ path = \"{}\" }}", sdk.display()),
+    );
+    std::fs::write(counter.join("Cargo.toml"), cargo)?;
+    std::fs::write(counter.join("src/lib.rs"), RUST_COUNTER_LIB)?;
+    std::fs::write(counter.join("contract.yaml"), RUST_COUNTER_YAML)?;
     std::fs::write(
         dir.join("README.md"),
-        "# Ivory project\n\nWrite contracts here. Deploy with `ivory-dev deploy`.\n\
+        "# Ivory project\n\nWrite arbitrary Rust contracts here. Build with `ivory-dev build contracts/counter` then deploy with `ivory-dev deploy contracts/counter/contract.yaml`.\n\
          Point `ivory.toml` at a local server or set `IVORY_PUBLIC_RPC` for our chain.\n\
          Apps import the Python `ivory-client` package.\n",
     )?;
     Ok(())
+}
+
+/// Build a Rust contract crate (Cargo project) to WASM and copy it next to the
+/// crate manifest. Release profile runs with debug info disabled.
+///
+/// # Errors
+///
+/// Missing manifest, cargo failure, or IO failure.
+pub fn build_contract(path: &Path, out: Option<&Path>) -> Result<PathBuf> {
+    let manifest = if path.is_dir() {
+        path.join("Cargo.toml")
+    } else if path.file_name().is_some_and(|n| n == "Cargo.toml") {
+        path.to_path_buf()
+    } else {
+        path.parent()
+            .context("contract path has no parent")?
+            .join("Cargo.toml")
+    };
+    if !manifest.is_file() {
+        bail!("no Rust contract Cargo.toml at {}", manifest.display());
+    }
+    let manifest_dir = manifest.parent().context("manifest parent")?;
+    let text = std::fs::read_to_string(&manifest)
+        .with_context(|| format!("read {}", manifest.display()))?;
+    let doc: toml::Value = toml::from_str(&text).context("parse Cargo.toml")?;
+    let name = doc
+        .get("package")
+        .and_then(|p| p.get("name"))
+        .and_then(toml::Value::as_str)
+        .context("Cargo.toml missing package.name")?;
+    let target_dir = manifest_dir.join("target");
+    let status = std::process::Command::new("cargo")
+        .arg("build")
+        .arg("--release")
+        .arg("--target")
+        .arg("wasm32-unknown-unknown")
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .env("CARGO_PROFILE_RELEASE_DEBUG", "false")
+        .status()
+        .context("run cargo build for contract")?;
+    if !status.success() {
+        bail!("cargo build failed for {}", manifest.display());
+    }
+    let file_name = format!("{}.wasm", name.replace('-', "_"));
+    let built = target_dir
+        .join("wasm32-unknown-unknown/release")
+        .join(&file_name);
+    if !built.is_file() {
+        bail!("built WASM not found at {}", built.display());
+    }
+    let dest = match out {
+        Some(out) if out.extension().is_some() => out.to_path_buf(),
+        Some(out) => {
+            std::fs::create_dir_all(out)?;
+            out.join(&file_name)
+        }
+        None => manifest_dir.join(&file_name),
+    };
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(&built, &dest)
+        .with_context(|| format!("copy {} -> {}", built.display(), dest.display()))?;
+    Ok(dest)
 }
 
 /// Walk from `start` upward looking for `ivory.toml`.

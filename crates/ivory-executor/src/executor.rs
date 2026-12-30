@@ -366,6 +366,64 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rust_contract_runs_arbitrary_logic_through_wasm_abi() {
+        let wasm = include_bytes!("../../../contracts/rust/counter/counter.wasm");
+        let state = StateDB::new();
+        let admin = addr(1);
+        state.set_account(admin, funded(0, 1_000_000_000));
+        let contract = addr(9);
+        state.set_code(contract, Bytes::from_slice(wasm));
+        let exec = Executor::new(state.clone());
+        let key = H256::from_bytes([0x11; 32]);
+        let mut expected = [0u8; 32];
+        expected[31] = 7;
+
+        let mut data = vec![1u8];
+        data.extend_from_slice(key.as_bytes());
+        data.extend_from_slice(&7u64.to_be_bytes());
+        let mut tx = transfer_tx(admin, contract, 0, 0, 200_000, 1);
+        tx.data = Bytes::from_vec(data);
+        let out = exec
+            .execute_transaction(&tx, &mut ExecutionContext::new(1, 0))
+            .unwrap();
+        assert!(out.receipt.status);
+        assert_eq!(out.call.output.as_slice(), &expected);
+        assert_eq!(
+            ivory_ledger::entry_get(&state, contract, key),
+            Some(U256::from(7u64))
+        );
+
+        let mut data = vec![0u8];
+        data.extend_from_slice(key.as_bytes());
+        let mut tx = transfer_tx(admin, contract, 1, 0, 100_000, 1);
+        tx.data = Bytes::from_vec(data);
+        let out = exec
+            .execute_transaction(&tx, &mut ExecutionContext::new(1, 0))
+            .unwrap();
+        assert_eq!(out.call.output.as_slice(), &expected);
+
+        let mut data = vec![3u8];
+        data.extend_from_slice(key.as_bytes());
+        let mut tx = transfer_tx(admin, contract, 2, 0, 100_000, 1);
+        tx.data = Bytes::from_vec(data);
+        let out = exec
+            .execute_transaction(&tx, &mut ExecutionContext::new(1, 0))
+            .unwrap();
+        assert_eq!(out.call.output.as_slice(), admin.as_bytes());
+
+        let mut data = vec![4u8];
+        data.extend_from_slice(key.as_bytes());
+        let mut tx = transfer_tx(admin, contract, 3, 0, 100_000, 1);
+        tx.data = Bytes::from_vec(data);
+        let out = exec
+            .execute_transaction(&tx, &mut ExecutionContext::new(1, 0))
+            .unwrap();
+        assert!(out.receipt.logs.iter().any(|log| {
+            log.address == contract && log.topics == vec![key] && log.data.as_slice() == b"counter"
+        }));
+    }
+
     fn credit_call_tx(
         from: Address,
         to: Address,

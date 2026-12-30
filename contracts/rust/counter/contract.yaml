@@ -1,0 +1,4 @@
+name: counter
+schema: app.v1
+description: Generic Rust key-value / counter contract using the generic Ivory ledger
+source: counter.wasm

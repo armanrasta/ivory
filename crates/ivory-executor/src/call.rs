@@ -125,10 +125,11 @@ pub fn execute_call(
                 )
                 .map_err(|e| ExecutionError::Vm(e.to_string()))?;
             let gas_used = gas_limit.saturating_sub(out.gas_left);
-            let output = out
-                .return_value
-                .map(output_from_i32)
-                .unwrap_or_else(Bytes::new);
+            let output = out.return_data.map(Bytes::from_vec).unwrap_or_else(|| {
+                out.return_value
+                    .map(output_from_i32)
+                    .unwrap_or_else(Bytes::new)
+            });
             Ok(CallResult {
                 success: out.success,
                 logs: out.logs,
